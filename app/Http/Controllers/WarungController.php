@@ -36,6 +36,7 @@ use App\Support\SheetValue;
 use App\Support\SpreadsheetDownload;
 use Carbon\Carbon;
 use Illuminate\Http\Request;
+use Illuminate\Support\Arr;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\Artisan;
 use Illuminate\Support\Facades\DB;
@@ -1041,8 +1042,25 @@ class WarungController extends Controller
         $archivedCategories = Category::onlyTrashed()->where('tenant_id', $this->tenantId())
             ->latest('deleted_at')->take(20)->get();
         $priceStoreId = $consolidated ? null : $this->storeId();
+        $editablePriceStores = $priceStoreId === null ? $priceStores : $priceStores->where('id', $priceStoreId);
 
-        return $this->view('products.index', compact('products', 'categories', 'archivedProducts', 'archivedCategories', 'priceStores', 'priceStoreId', 'filters'));
+        return $this->view('products.index', compact('products', 'categories', 'archivedProducts', 'archivedCategories', 'priceStores', 'priceStoreId', 'editablePriceStores', 'filters'));
+    }
+
+    private function validateProductPriceScope(Request $request, ?int $storeId): void
+    {
+        $request->validate([
+            'price_store_id' => ['sometimes', 'required', Rule::in([$storeId ?? 'all'])],
+        ], ['price_store_id.in' => 'Pilihan warung sudah berubah. Buka kembali form harga sebelum menyimpan.']);
+    }
+
+    private function saveStoreProductPrice(Product $product, int $storeId, array $values): void
+    {
+        $price = $product->storePrices()->updateOrCreate(['store_id' => $storeId], $values + ['tenant_id' => $product->tenant_id]);
+
+        if ($price->selling_price === null && $price->online_selling_price === null && ($price->is_available ?? true)) {
+            $price->delete();
+        }
     }
 
     /**
@@ -1053,18 +1071,24 @@ class WarungController extends Controller
     {
         abort_unless($product->tenant_id === $this->tenantId(), 404);
         abort_unless($product->product_type === 'menu', 422, 'Harga jual hanya berlaku untuk menu siap jual.');
+        $priceStoreId = $this->isConsolidated() ? null : $this->storeId();
+        $this->validateProductPriceScope($request, $priceStoreId);
         $storeIds = $this->stores()->pluck('id')->all();
+        if ($priceStoreId !== null) {
+            $storeIds = array_intersect($storeIds, [$priceStoreId]);
+        }
         $data = $request->validate([
             'stores' => ['nullable', 'array'],
             'stores.*.selling_price' => ['nullable', 'numeric', 'min:0'],
             'stores.*.online_selling_price' => ['nullable', 'numeric', 'min:0'],
-            'stores.*.is_available' => ['nullable', 'boolean'],
+            'stores.*.is_available' => ['sometimes', 'boolean'],
+            'replace_prices' => ['sometimes', 'boolean'],
             'prices' => ['nullable', 'array', 'max:20'],
             'prices.*.id' => ['nullable', 'integer'],
             'prices.*.label' => ['required', 'string', 'max:60'],
             'prices.*.price' => ['required', 'numeric', 'min:0'],
             'prices.*.online_price' => ['nullable', 'numeric', 'min:0'],
-            'prices.*.store_id' => ['nullable', 'integer', Rule::in($storeIds)],
+            'prices.*.store_id' => [$priceStoreId === null ? 'nullable' : 'required', 'integer', Rule::in($storeIds)],
         ], [], [
             'prices.*.label' => 'nama pilihan harga',
             'prices.*.price' => 'nominal pilihan harga',
@@ -1075,23 +1099,22 @@ class WarungController extends Controller
         $labels = collect($data['prices'] ?? [])->map(fn ($row) => Str::lower(trim($row['label'])).'|'.($row['store_id'] ?? ''));
         abort_if($labels->duplicates()->isNotEmpty(), 422, 'Nama pilihan harga tidak boleh sama untuk warung yang sama.');
 
-        DB::transaction(function () use ($product, $data, $storeIds) {
-            // Akun satu cabang hanya melihat dan mengelola harga cabangnya serta harga semua warung.
-            $visiblePrices = fn () => $product->prices()->where(fn ($query) => $query->whereNull('store_id')->orWhereIn('store_id', $storeIds));
+        DB::transaction(function () use ($product, $data, $storeIds, $priceStoreId) {
+            Product::whereKey($product->id)->lockForUpdate()->firstOrFail();
             foreach ($data['stores'] ?? [] as $storeId => $row) {
-                $values = [
-                    'selling_price' => isset($row['selling_price']) && $row['selling_price'] !== '' ? $row['selling_price'] : null,
-                    'online_selling_price' => isset($row['online_selling_price']) && $row['online_selling_price'] !== '' ? $row['online_selling_price'] : null,
-                    'is_available' => (bool) ($row['is_available'] ?? false),
-                ];
-                if ($values['selling_price'] === null && $values['online_selling_price'] === null && $values['is_available']) {
-                    ProductStorePrice::where('product_id', $product->id)->where('store_id', $storeId)->delete();
-
-                    continue;
-                }
-                ProductStorePrice::updateOrCreate(['product_id' => $product->id, 'store_id' => (int) $storeId], $values + ['tenant_id' => $this->tenantId()]);
+                $this->saveStoreProductPrice($product, (int) $storeId, Arr::only($row, ['selling_price', 'online_selling_price', 'is_available']));
             }
 
+            if (! isset($data['prices']) && ! ($data['replace_prices'] ?? false)) {
+                return;
+            }
+
+            $editablePrices = fn () => $product->prices()->where(function ($query) use ($storeIds, $priceStoreId) {
+                $query->whereIn('store_id', $storeIds);
+                if ($priceStoreId === null) {
+                    $query->orWhereNull('store_id');
+                }
+            });
             $keep = [];
             foreach (array_values($data['prices'] ?? []) as $position => $row) {
                 $values = [
@@ -1099,17 +1122,17 @@ class WarungController extends Controller
                     'online_price' => isset($row['online_price']) && $row['online_price'] !== '' ? $row['online_price'] : null,
                     'store_id' => $row['store_id'] ?? null, 'position' => $position,
                 ];
-                $price = ! empty($row['id']) ? $visiblePrices()->whereKey($row['id'])->first() : null;
+                $price = ! empty($row['id']) ? $editablePrices()->whereKey($row['id'])->firstOrFail() : null;
                 $price ? $price->update($values) : $price = $product->prices()->create($values);
                 $keep[] = $price->id;
             }
-            $visiblePrices()->whereNotIn('id', $keep)->delete();
+            $editablePrices()->whereNotIn('id', $keep)->delete();
         });
 
         return back()->with('success', 'Harga '.$product->name.' berhasil diperbarui.');
     }
 
-    private function productData(Request $request, ?Product $product = null): array
+    private function productData(Request $request, ?Product $product = null, ?int $priceStoreId = null): array
     {
         return $request->validate([
             'name' => 'required|string|max:120',
@@ -1118,7 +1141,8 @@ class WarungController extends Controller
                 ->where('product_type', $product?->product_type ?? ($request->input('product_type') === 'ingredient' ? 'ingredient' : 'menu'))->ignore($product?->id)],
             'barcode' => ['nullable', 'string', 'max:80', Rule::unique('products')->where('tenant_id', $this->tenantId())->ignore($product?->id)],
             'category_id' => ['nullable', Rule::exists('categories', 'id')->where('tenant_id', $this->tenantId())->whereNull('deleted_at')],
-            'unit' => 'required|string|max:20', 'purchase_price' => 'required|numeric|min:0', 'selling_price' => 'required|numeric|min:0',
+            'unit' => 'required|string|max:20', 'purchase_price' => 'required|numeric|min:0',
+            'selling_price' => [$priceStoreId === null ? 'required' : 'nullable', 'numeric', 'min:0'],
             'online_selling_price' => 'nullable|numeric|min:0', 'minimum_stock' => 'required|integer|min:0',
             'product_type' => [$product ? 'nullable' : 'required', Rule::in(['menu', 'ingredient'])], 'initial_stock' => 'nullable|numeric|min:0',
         ]);
@@ -1164,10 +1188,24 @@ class WarungController extends Controller
     public function updateProduct(Request $request, Product $product)
     {
         abort_unless($product->tenant_id === $this->tenantId(), 404);
-        $data = $this->productData($request, $product);
+        $priceStoreId = $product->product_type === 'menu' && ! $this->isConsolidated() ? $this->storeId() : null;
+        $this->validateProductPriceScope($request, $priceStoreId);
+        $data = $this->productData($request, $product, $priceStoreId);
         unset($data['initial_stock'], $data['product_type']);
-        $data['online_selling_price'] = $data['online_selling_price'] ?? $data['selling_price'];
-        $product->update($data);
+        if ($priceStoreId === null) {
+            $data['online_selling_price'] = $data['online_selling_price'] ?? $data['selling_price'];
+            $product->update($data);
+        } else {
+            $priceFields = ['selling_price', 'online_selling_price'];
+            DB::transaction(function () use ($product, $data, $priceFields, $priceStoreId) {
+                $lockedProduct = Product::whereKey($product->id)->lockForUpdate()->firstOrFail();
+                $lockedProduct->update(Arr::except($data, $priceFields));
+                $prices = Arr::only($data, $priceFields);
+                if ($prices !== []) {
+                    $this->saveStoreProductPrice($lockedProduct, $priceStoreId, $prices);
+                }
+            });
+        }
 
         return back()->with('success', 'Produk berhasil diperbarui.');
     }

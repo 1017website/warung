@@ -63,7 +63,13 @@ class SeptemberRevisionTest extends TestCase
     public function test_price_can_differ_per_store(): void
     {
         ['storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'cashierB' => $cashierB, 'menu' => $menu] = $this->setupWarung();
-        ProductStorePrice::create(['tenant_id' => $menu->tenant_id, 'product_id' => $menu->id, 'store_id' => $storeB->id, 'selling_price' => 7000]);
+        $this->actingAs($admin)->withSession(['store_id' => $storeB->id, 'view_scope' => 'store'])->put(route('products.update', $menu), [
+            'price_store_id' => $storeB->id,
+            'name' => $menu->name, 'sku' => $menu->sku, 'unit' => $menu->unit,
+            'purchase_price' => 2000, 'minimum_stock' => 2, 'selling_price' => 7000, 'online_selling_price' => '',
+        ])->assertRedirect()->assertSessionHasNoErrors();
+
+        $this->assertSame(6000.0, $menu->fresh()->priceAt(null));
 
         $this->checkout($admin, $storeA, [['id' => $menu->id, 'qty' => 1]])->assertOk();
         $this->checkout($cashierB, $storeB, [['id' => $menu->id, 'qty' => 1]])->assertOk();
@@ -109,7 +115,7 @@ class SeptemberRevisionTest extends TestCase
         ['storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'menu' => $menu] = $this->setupWarung();
         $old = ProductPrice::create(['tenant_id' => $menu->tenant_id, 'product_id' => $menu->id, 'label' => 'Lama', 'price' => 1000]);
 
-        $this->actingAs($admin)->withSession(['store_id' => $storeA->id])->put("/produk/{$menu->id}/harga", [
+        $this->actingAs($admin)->withSession(['store_id' => $storeA->id, 'view_scope' => 'consolidated'])->put("/produk/{$menu->id}/harga", [
             'stores' => [
                 $storeA->id => ['selling_price' => '', 'online_selling_price' => '', 'is_available' => '1'],
                 $storeB->id => ['selling_price' => '7000', 'online_selling_price' => '8000', 'is_available' => '1'],
@@ -138,6 +144,49 @@ class SeptemberRevisionTest extends TestCase
         // Pilihan harga cabang lain tidak terlihat sehingga tidak ikut terhapus.
         $this->actingAs($opsAdmin)->put("/produk/{$menu->id}/harga", ['prices' => [['label' => 'Kecil', 'price' => '5000', 'store_id' => (string) $storeA->id]]])->assertRedirect();
         $this->assertDatabaseHas('product_prices', ['id' => $foreign->id]);
+    }
+
+    public function test_price_modal_preserves_shared_and_other_store_prices_in_store_view(): void
+    {
+        ['storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'menu' => $menu] = $this->setupWarung();
+        $shared = $menu->prices()->create(['tenant_id' => $menu->tenant_id, 'label' => 'Jumbo', 'price' => 9000]);
+        $local = $menu->prices()->create(['tenant_id' => $menu->tenant_id, 'label' => 'Promo A', 'price' => 4000, 'store_id' => $storeA->id]);
+        $other = $menu->prices()->create(['tenant_id' => $menu->tenant_id, 'label' => 'Promo B', 'price' => 5000, 'store_id' => $storeB->id]);
+
+        $this->actingAs($admin)->withSession(['store_id' => $storeA->id, 'view_scope' => 'store'])
+            ->get('/produk')->assertOk()->assertSee('Harga khusus '.$storeA->name)->assertDontSee('Promo B');
+
+        $this->put(route('products.prices', $menu), [
+            'stores' => [$storeA->id => ['online_selling_price' => 8000]],
+        ])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame(8000.0, $menu->fresh()->priceAt($storeA->id, true));
+        $this->assertSame(6000.0, $menu->fresh()->priceAt($storeB->id, true));
+        $this->assertDatabaseHas('product_prices', ['id' => $local->id]);
+
+        $this->put(route('products.prices', $menu), ['replace_prices' => '1'])->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseMissing('product_prices', ['id' => $local->id]);
+        $this->assertDatabaseHas('product_prices', ['id' => $shared->id, 'price' => 9000]);
+        $this->assertDatabaseHas('product_prices', ['id' => $other->id, 'price' => 5000]);
+    }
+
+    public function test_product_edit_resets_local_override_and_updates_defaults_in_consolidated_view(): void
+    {
+        ['storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'menu' => $menu] = $this->setupWarung();
+        $menu->storePrices()->create(['tenant_id' => $menu->tenant_id, 'store_id' => $storeA->id, 'selling_price' => 7000, 'is_available' => false]);
+        $payload = ['name' => $menu->name, 'sku' => $menu->sku, 'unit' => $menu->unit, 'purchase_price' => 2000, 'minimum_stock' => 2];
+
+        $this->actingAs($admin)->withSession(['store_id' => $storeA->id, 'view_scope' => 'store']);
+        $this->put(route('products.update', $menu), $payload + ['price_store_id' => $storeB->id, 'selling_price' => 9000])
+            ->assertSessionHasErrors('price_store_id');
+        $this->put(route('products.update', $menu), $payload + ['price_store_id' => $storeA->id, 'selling_price' => '', 'online_selling_price' => ''])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $menu->refresh();
+        $this->assertSame(6000.0, $menu->priceAt($storeA->id));
+        $this->assertFalse($menu->isAvailableAt($storeA->id));
+
+        $this->withSession(['view_scope' => 'consolidated'])->put(route('products.update', $menu), $payload + ['price_store_id' => 'all', 'selling_price' => 8500])
+            ->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertSame(8500.0, $menu->fresh()->priceAt($storeB->id));
     }
 
     // Poin 2 · Export: SKU/barcode tidak rusak dan pilihan harga ikut tersimpan.
