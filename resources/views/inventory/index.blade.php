@@ -33,7 +33,7 @@
     <div class="inventory-note"><i class="bi bi-info-circle"></i><span>Stok awal otomatis mengambil sisa hari sebelumnya. Koreksi stok awal hanya tersedia bagi Admin Operasional dan jenjang di atasnya. Kolom <b>Rusak / tidak layak</b> diisi manual untuk bahan yang tidak bisa diproses ulang dan langsung mengurangi sisa stok. Stock opname mereset saldo sistem ke sisa fisik.</span></div>
     <div class="table-wrap inventory-table-wrap"><table class="inventory-live-table"><thead><tr><th>SKU / bahan baku</th><th>Kategori</th><th>Stok awal</th><th>Stok datang</th><th>Stok terpakai</th><th>Stok terolah</th><th>Rusak / tidak layak</th><th>Sisa stok</th><th>Keterangan</th><th>Status</th></tr></thead><tbody>
     @forelse($ingredientStocks as $stock)
-        @php($min=$stock->product->minimum_stock)
+        @php($min=$stock->product->minimumStockAt($stock->store_id))
         @php($status=$stock->quantity<=0?'KOSONG':($stock->quantity<=max(1,$min/2)?'Tidak aman':($stock->quantity<=$min?'Perlu perhatian':'Aman')))
         @php($class=$status==='Aman'?'':($status==='Perlu perhatian'?'amber':'red'))
         <tr data-stock-row data-search="{{ \Illuminate\Support\Str::lower($stock->product->name.' '.$stock->product->sku.' '.$stock->product->ingredient_sku.' '.($stock->product->category?->name ?? 'Bahan baku')) }}" data-alert="{{ $status==='Aman'?0:1 }}">
@@ -62,7 +62,7 @@
         @php($actual=$stock->count?->actual_quantity)
         @php($difference=$actual===null?null:(float)$stock->count->expected_quantity-(float)$actual)
         @php($balanced=$difference!==null&&abs((float)$difference)<0.001)
-        <tr data-stock-row data-search="{{ \Illuminate\Support\Str::lower($stock->product->name.' '.$stock->product->sku.' '.$stock->product->ingredient_sku.' '.($stock->product->category?->name ?? 'Menu')) }}" data-alert="{{ (float)$stock->quantity<=(float)$stock->product->minimum_stock?1:0 }}" data-unbalanced="{{ $difference!==null&&!$balanced?1:0 }}">
+        <tr data-stock-row data-search="{{ \Illuminate\Support\Str::lower($stock->product->name.' '.$stock->product->sku.' '.$stock->product->ingredient_sku.' '.($stock->product->category?->name ?? 'Menu')) }}" data-alert="{{ (float)$stock->quantity<=$stock->product->minimumStockAt($stock->store_id)?1:0 }}" data-unbalanced="{{ $difference!==null&&!$balanced?1:0 }}">
             <td><div class="cell-main">{{ $stock->product->name }}</div><div class="cell-sub">{{ $stock->product->sku }} · {{ $stock->product->unit }}</div></td>
             <td>{{ $stock->product->category?->name ?? 'Menu' }}</td>
             <td><input class="inventory-live-input" type="number" min="0" step="0.001" name="opening_quantity" value="{{ (float)$stock->opening }}" data-live-stock data-url="{{ route('inventory.row.update',$stock->product) }}" @disabled($readOnly || !$canEditOpening) title="{{ $canEditOpening?'Edit stok awal':'Khusus Admin Operasional' }}"></td>
@@ -120,7 +120,7 @@
         <ul class="import-rules"><li>Kolom wajib: <code>SKU</code> dan <code>Jumlah</code>. Kolom <code>Jenis</code> (Olahan / Bahan baku) membedakan SKU yang dipakai menu sekaligus bahan baku.</li><li>Produk baru ditambahkan lewat menu Produk → Import Excel.</li></ul>
         <div class="import-step"><span class="import-step-no">2</span><div><b>Pilih cara impor</b><small>Semua perubahan tercatat di pergerakan stok.</small></div></div>
         <div class="service-grid stock-import-mode"><label class="service-option active"><input type="radio" name="mode" value="set" checked hidden><i class="bi bi-clipboard-check"></i><span>Setel sisa stok<br><small>Jumlah = stok fisik (stock opname)</small></span></label><label class="service-option"><input type="radio" name="mode" value="add" hidden><i class="bi bi-plus-circle"></i><span>Tambah stok<br><small>Jumlah ditambahkan ke stok sekarang</small></span></label></div>
-        @include('products.stock-stores', ['label' => 'Stok diperbarui di warung', 'hint' => 'Jumlah yang sama diterapkan ke setiap warung yang dicentang.', 'isConsolidated' => false])
+        @include('products.stock-stores', ['label' => 'Stok diperbarui di warung', 'hint' => 'Jumlah yang sama diterapkan ke setiap warung yang dicentang.', 'selectAll' => false])
         <div class="import-step"><span class="import-step-no">3</span><div><b>Upload file</b><small>Excel .xlsx / .xls atau .csv, maksimal 5 MB.</small></div></div>
         <input type="file" name="file" accept=".xlsx,.xls,.csv" required data-file-hint="Excel .xlsx / .xls atau .csv" data-max-mb="5">
         <button class="btn btn-primary import-submit"><i class="bi bi-upload"></i> Import stok</button>

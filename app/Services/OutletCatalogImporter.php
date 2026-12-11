@@ -76,9 +76,9 @@ final class OutletCatalogImporter
     private array $storeIds;
 
     /** @param int|list<int> $storeIds Warung yang menerima stok dari kolom STOK. */
-    public function __construct(private int $tenantId, int|array $storeIds, private int $userId)
+    public function __construct(private int $tenantId, int|array $storeIds, private int $userId, private ?int $storeId = null)
     {
-        $this->storeIds = array_values(array_unique(array_map('intval', (array) $storeIds)));
+        $this->storeIds = $storeId === null ? array_values(array_unique(array_map('intval', (array) $storeIds))) : [$storeId];
     }
 
     /** Workbook dikenali dari nama sheet atau judul kolom khas file outlet. */
@@ -205,6 +205,11 @@ final class OutletCatalogImporter
     private function importIngredient(string $sheet, array $record): void
     {
         $product = $this->products->first(fn (Product $product) => $product->product_type === 'ingredient' && Str::upper($product->sku) === $record['sku']);
+        if ($this->storeId !== null) {
+            $this->importStoreProduct($product, $record, $sheet);
+
+            return;
+        }
         $values = ['name' => $record['name'], 'product_type' => 'ingredient'] + $this->commonValues($record, $product);
         $product = $this->save($product, $values + ['sku' => $record['sku']], 'ingredient');
         $this->applyStock($product, $record, $sheet);
@@ -225,15 +230,44 @@ final class OutletCatalogImporter
             ?? ($groupSize === 1 ? $menus->first(fn (Product $menu) => Str::upper($menu->sku) === $record['sku']) : null)
             ?? $menus->first(fn (Product $menu) => $menu->ingredient_sku === null && Str::lower($menu->name) === $name);
         $online = SheetValue::number($record['online_price'] ?? null);
+        $prices = ['selling_price' => round($price), 'online_selling_price' => round($online && $online > 0 ? $online : $price)];
+        if ($this->storeId !== null) {
+            $this->importStoreProduct($product, $record, $record['sheet'], $prices);
+
+            return;
+        }
         $values = [
             'name' => $record['name'], 'product_type' => 'menu', 'ingredient_sku' => $record['sku'],
-            'selling_price' => round($price), 'online_selling_price' => round($online && $online > 0 ? $online : $price),
-        ] + $this->commonValues($record, $product);
+        ] + $prices + $this->commonValues($record, $product);
         if (! $product) {
             $values['sku'] = $this->menuSku($record['sku'], $groupSize);
         }
         $product = $this->save($product, $values, 'menu');
         $this->applyStock($product, $record, $record['sheet']);
+    }
+
+    private function importStoreProduct(?Product $product, array $record, string $sheet, array $values = []): void
+    {
+        $product = $product ? Product::where('tenant_id', $this->tenantId)->where('is_active', true)
+            ->lockForUpdate()->find($product->id) : null;
+        if ($product === null) {
+            $this->notes[] = "{$sheet} baris {$record['row']}: SKU {$record['sku']} dilewati. Produk baru atau arsip semua warung dikelola dari Consolidated.";
+
+            return;
+        }
+        $purchase = SheetValue::number($record['purchase_price'] ?? null);
+        if ($purchase !== null && $purchase >= 0) {
+            $values['purchase_price'] = $purchase;
+        }
+        $minimum = SheetValue::number($record['minimum'] ?? null);
+        if ($minimum !== null && $minimum >= 0) {
+            $values['minimum_stock'] = (int) round($minimum);
+        }
+        if ($values !== []) {
+            $product->storePrices()->updateOrCreate(['store_id' => $this->storeId], $values + ['tenant_id' => $this->tenantId]);
+        }
+        $this->stats[$product->product_type.'_updated']++;
+        $this->applyStock($product, $record, $sheet);
     }
 
     /** SKU menu: SKU asal bila hanya dipakai satu menu, selain itu SKU-1, SKU-2, ... yang belum terpakai. */

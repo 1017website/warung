@@ -79,13 +79,16 @@ final class ImportTemplate
                     ['Stok Awal', 'opsional', 'Stok awal cabang aktif, hanya untuk produk yang belum punya stok hari ini.', '30'],
                 ]],
                 ['name' => 'Harga Warung', 'title' => 'Sheet Harga Warung (opsional) · harga berbeda per cabang', 'columns' => [
-                    ['SKU', 'wajib', 'SKU menu yang sudah ada.', 'ES-TEH-01'],
+                    ['SKU', 'wajib', 'SKU produk yang sudah ada.', 'ES-TEH-01'],
                     ['Nama Produk', 'opsional', 'Hanya sebagai keterangan.', 'Es Teh Manis'],
                     ['Kode Warung', 'wajib', 'Kode cabang (lihat Pengaturan → Cabang).', 'WB'],
                     ['Nama Warung', 'opsional', 'Hanya sebagai keterangan.', 'Warung B'],
                     ['Dijual', 'opsional', 'Ya atau Tidak. Tidak = menu disembunyikan di cabang itu.', 'Ya'],
                     ['Harga Normal', 'opsional', 'Kosong = ikut harga default.', '7000'],
                     ['Harga Online', 'opsional', 'Kosong = ikut harga default.', ''],
+                    ['Harga Beli', 'opsional', 'Harga beli di warung ini. Kosong = ikut harga katalog.', '2500'],
+                    ['Stok Minimum', 'opsional', 'Batas stok di warung ini. Kosong = ikut batas katalog.', '5'],
+                    ['Jenis', 'opsional', 'Isi ingredient untuk bahan baku dan menu untuk olahan.', 'menu'],
                 ]],
                 ['name' => 'Pilihan Harga', 'title' => 'Sheet Pilihan Harga (opsional) · satu SKU banyak harga', 'columns' => [
                     ['SKU', 'wajib', 'SKU menu yang sudah ada.', 'ES-TEH-01'],
@@ -98,7 +101,7 @@ final class ImportTemplate
             ],
             'rules' => [
                 'Baris pertama berisi judul kolom persis seperti template.',
-                'SKU yang sudah ada (dengan jenis yang sama) diperbarui; SKU baru dibuat.',
+                'SKU baru ditambahkan dari Consolidated. Dari satu warung, impor hanya memperbarui harga dan stok SKU yang sudah ada.',
                 'Sheet Harga Warung dan Pilihan Harga boleh dihapus bila tidak dipakai.',
                 'Simpan SKU dan barcode sebagai teks agar nol di depan tidak hilang (template sudah diatur begitu).',
             ],

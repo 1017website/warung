@@ -80,7 +80,7 @@ class October14RevisionTest extends TestCase
         }
         // Halaman produk consolidated menampilkan stok setiap warung.
         $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->get('/produk')->assertOk()
-            ->assertSee('title="PSL">PSL 15</span>', false)->assertSee('title="WKA">WKA 15</span>', false);
+            ->assertSee('title="PSL">PSL 15 / min.', false)->assertSee('title="WKA">WKA 15 / min.', false);
 
         // Hanya sebagian warung yang dicentang: warung lain mulai dari 0.
         $this->actingAs($admin)->post('/produk', $this->newProduct(['sku' => 'TMP-1', 'name' => 'Tempe Mendoan', 'stock_store_ids' => [$psl->id]]))->assertSessionHasNoErrors();
@@ -100,7 +100,7 @@ class October14RevisionTest extends TestCase
         $foreignTenant = Tenant::create(['name' => 'Lain', 'slug' => 'lain']);
         $foreign = Store::create(['tenant_id' => $foreignTenant->id, 'name' => 'Asing', 'code' => 'ASG', 'is_active' => true]);
 
-        $this->actingAs($admin)->post('/produk', $this->newProduct(['stock_store_ids' => [$foreign->id]]))->assertSessionHasErrors('stock_store_ids.0');
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk', $this->newProduct(['stock_store_ids' => [$foreign->id]]))->assertSessionHasErrors('stock_store_ids.0');
         $this->assertFalse(Product::where('sku', 'BKW-1')->exists());
     }
 
@@ -115,7 +115,7 @@ class October14RevisionTest extends TestCase
         $path = tempnam(sys_get_temp_dir(), 'stores').'.xlsx';
         (new Xlsx($book))->save($path);
 
-        $this->actingAs($admin)->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true), 'stock_store_ids' => [$psl->id, $wka->id]])
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true), 'stock_store_ids' => [$psl->id, $wka->id]])
             ->assertSessionHas('success', '1 produk berhasil diimpor/diperbarui; stok masuk ke PSL dan WKA.');
         $bakwan = Product::where('sku', 'BKW-1')->firstOrFail();
         $this->assertSame(12.0, $this->menuStock($bakwan, $psl));
@@ -131,6 +131,18 @@ class October14RevisionTest extends TestCase
         (new Xlsx($book))->save($path);
 
         return new UploadedFile($path, 'stok.xlsx', null, null, true);
+    }
+
+    public function test_stock_import_from_one_store_rejects_another_store(): void
+    {
+        ['admin' => $admin, 'wts' => $wts, 'psl' => $psl, 'menu' => $menu] = $this->setupWarung();
+
+        $this->actingAs($admin)->withSession(['store_id' => $wts->id, 'view_scope' => 'store'])->post('/gudang/import', [
+            'mode' => 'set', 'stock_scope' => $wts->id, 'stock_store_ids' => [$psl->id],
+            'file' => $this->stockFile([['NA-1', 'Nasi Ayam', 'Olahan', 'porsi', 20, 12]]),
+        ])->assertSessionHasErrors('stock_store_ids.0');
+        $this->assertSame(20.0, $this->menuStock($menu, $wts));
+        $this->assertNull($this->menuStock($menu, $psl));
     }
 
     public function test_stock_template_lists_products_with_current_balance(): void
@@ -182,7 +194,7 @@ class October14RevisionTest extends TestCase
         ]);
         ProductStock::create(['tenant_id' => $tenant->id, 'store_id' => $wts->id, 'product_id' => $ayam->id, 'quantity' => 4]);
 
-        $this->actingAs($admin)->withSession(['store_id' => $wts->id])->post('/gudang/import', [
+        $this->actingAs($admin)->withSession(['store_id' => $wts->id, 'view_scope' => 'consolidated'])->post('/gudang/import', [
             'mode' => 'set', 'stock_store_ids' => [$wts->id, $psl->id],
             'file' => $this->stockFile([
                 ['NA-1', 'Nasi Ayam', 'Olahan', 'porsi', 20, 12],

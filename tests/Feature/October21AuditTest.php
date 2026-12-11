@@ -47,7 +47,8 @@ class October21AuditTest extends TestCase
         $this->actingAs($cashier)->post('/gudang/production', [
             'ingredient_product_id' => $raw->id, 'menu_product_id' => $menu->id, 'ingredient_quantity' => 1, 'output_quantity' => 2,
         ])->assertSessionHasNoErrors();
-        $this->actingAs($admin)->delete("/produk/{$menu->id}")->assertSessionHasNoErrors();
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])
+            ->delete("/produk/{$menu->id}", ['archive_store_id' => 'all'])->assertSessionHasNoErrors();
 
         $this->actingAs($cashier)->get('/gudang')->assertOk()->assertSee('Ayam Bakar');
     }
@@ -84,7 +85,7 @@ class October21AuditTest extends TestCase
         $path = tempnam(sys_get_temp_dir(), 'audit').'.xlsx';
         (new Xlsx($book))->save($path);
 
-        $this->actingAs($admin)->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true)])
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true)])
             ->assertSessionHasNoErrors()->assertSessionHas('success', fn ($message) => str_contains($message, 'barcode BR-1 sudah dipakai Ayam Bakar'));
         $this->assertFalse($category->fresh()->trashed());
         $this->assertNull(Product::where('sku', 'BKW-1')->value('barcode'));
@@ -119,7 +120,7 @@ class October21AuditTest extends TestCase
     {
         ['tenant' => $tenant, 'other' => $other, 'admin' => $admin] = $this->setupWarung();
         $user = User::create(['tenant_id' => $tenant->id, 'store_id' => $other->id, 'name' => 'Kasir KNG', 'email' => 'kng@audit.test', 'role' => 'cashier', 'is_active' => true, 'password' => 'password']);
-        $this->actingAs($admin)->patch("/pengaturan/pengguna/{$user->id}/status", ['is_active' => 0])->assertSessionHasNoErrors();
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->patch("/pengaturan/pengguna/{$user->id}/status", ['is_active' => 0])->assertSessionHasNoErrors();
         $this->actingAs($admin)->patch("/pengaturan/cabang/{$other->id}/status", ['is_active' => 0])->assertSessionHasNoErrors();
 
         $this->actingAs($admin)->from('/pengaturan')->patch("/pengaturan/pengguna/{$user->id}/status", ['is_active' => 1])
@@ -131,7 +132,9 @@ class October21AuditTest extends TestCase
     {
         ['admin' => $admin] = $this->setupWarung();
         $payload = ['key' => 'kasir_senior', 'name' => 'Kasir Senior', 'modules' => ['pos']];
-        $this->actingAs($admin)->post('/pengaturan/role', $payload)->assertSessionHasNoErrors();
+        $this->actingAs($admin)->withSession(['view_scope' => 'store'])->post('/pengaturan/role', $payload)->assertSessionHasErrors();
+        $this->assertDatabaseMissing('roles', ['key' => 'kasir_senior']);
+        $this->withSession(['view_scope' => 'consolidated'])->post('/pengaturan/role', $payload)->assertSessionHasNoErrors();
         $role = Role::where('key', 'kasir_senior')->firstOrFail();
         $this->actingAs($admin)->delete("/pengaturan/role/{$role->id}")->assertSessionHasNoErrors();
 

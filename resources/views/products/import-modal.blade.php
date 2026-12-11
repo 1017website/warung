@@ -2,7 +2,7 @@
 @php($importFormats = \App\Support\ImportTemplate::FORMATS)
 @php($statusBadges = ['wajib' => 'import-required', 'menu' => 'amber', 'opsional' => 'gray'])
 <div class="modal" id="import-modal"><div class="modal-card import-card">
-    <div class="modal-head"><div><h2>Import produk dari Excel</h2><div class="hint">Tambah atau perbarui menu, bahan baku, dan stok sekaligus.</div></div><button class="modal-close" type="button" onclick="closeModal('import-modal')" aria-label="Tutup">×</button></div>
+    <div class="modal-head"><div><h2>Import produk dari Excel</h2><div class="hint">{{ $isConsolidated ? 'Perbarui katalog bersama dan atur tujuan stok.' : 'Harga dan stok SKU yang sudah ada diperbarui di '.$activeStore->name.'. Baris harga dengan kode warung lain dilewati. Gunakan Consolidated untuk menambah produk atau mengubah katalog bersama.' }}</div></div><button class="modal-close" type="button" onclick="closeModal('import-modal')" aria-label="Tutup">×</button></div>
     <form method="POST" action="{{ route('products.import') }}" enctype="multipart/form-data" class="import-form">@csrf
         <div class="import-step"><span class="import-step-no">1</span><div><b>Pilih format &amp; siapkan file</b><small>Klik format untuk melihat kolom yang harus diisi, atau unduh template kosongnya.</small></div></div>
         <div class="import-tabs" role="tablist">
@@ -32,12 +32,12 @@
                 <ul class="import-rules">@foreach($format['rules'] as $rule)<li>{{ $rule }}</li>@endforeach</ul>
             </div>
         @endforeach
-        @if($priceStores->count() > 1)
+        @if($isConsolidated && $priceStores->count() > 1)
         <div class="import-step"><span class="import-step-no">2</span><div><b>Upload file &amp; pilih warung</b><small>Stok dari kolom STOK / Stok Awal dicatat di setiap warung yang dicentang.</small></div></div>
-        @include('products.stock-stores', ['label' => 'Stok masuk ke warung', 'hint' => 'Data produk dan harga tetap berlaku untuk semua warung; hanya stok yang mengikuti pilihan ini.'])
         @else
         <div class="import-step"><span class="import-step-no">2</span><div><b>Upload file</b><small>Stok dari kolom STOK / Stok Awal masuk ke cabang <strong>{{ $activeStore->name }}</strong>.</small></div></div>
         @endif
+        @include('products.stock-stores', ['label' => 'Stok masuk ke warung', 'hint' => 'Pilihan warung di sini berlaku untuk stok. Data di sheet Produk mengubah katalog bersama.'])
         <input type="file" name="file" accept=".xlsx,.xls,.csv" required data-file-hint="Excel .xlsx / .xls atau .csv" data-max-mb="5">
         <button class="btn btn-primary import-submit"><i class="bi bi-upload"></i> Import &amp; perbarui</button>
     </form>

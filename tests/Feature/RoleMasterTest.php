@@ -23,6 +23,8 @@ class RoleMasterTest extends TestCase
             'role' => User::SUPERADMIN, 'is_active' => true, 'password' => 'password',
         ]);
 
+        $this->withSession(['view_scope' => 'consolidated']);
+
         return compact('tenant', 'store', 'superadmin');
     }
 

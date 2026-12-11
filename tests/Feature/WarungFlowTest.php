@@ -64,11 +64,15 @@ class WarungFlowTest extends TestCase
         $this->assertDatabaseHas('transactions', ['member_id' => $member->id, 'total' => 20000, 'payment_method' => 'deposit', 'report_type' => 'real', 'service_type' => 'dine_in', 'table_number' => 'A-7']);
     }
 
-    public function test_product_delete_is_soft_delete(): void
+    public function test_consolidated_product_archive_requires_the_all_stores_scope(): void
     {
         ['tenant' => $tenant, 'store' => $store, 'user' => $user] = $this->setupWarung();
         $product = Product::create(['tenant_id' => $tenant->id, 'name' => 'Teh', 'sku' => 'TEH', 'unit' => 'pcs', 'purchase_price' => 1000, 'selling_price' => 3000, 'minimum_stock' => 2]);
-        $this->actingAs($user)->withSession(['store_id' => $store->id])->delete("/produk/{$product->id}")->assertRedirect();
+        $this->actingAs($user)->withSession(['store_id' => $store->id, 'view_scope' => 'consolidated']);
+        $this->delete("/produk/{$product->id}")->assertSessionHasErrors('archive_store_id');
+        $this->delete("/produk/{$product->id}", ['archive_store_id' => (string) $store->id])->assertSessionHasErrors('archive_store_id');
+        $this->assertNotSoftDeleted($product);
+        $this->delete("/produk/{$product->id}", ['archive_store_id' => 'all'])->assertRedirect()->assertSessionHasNoErrors();
         $this->assertSoftDeleted($product);
     }
 

@@ -3,6 +3,7 @@
 namespace App\Models;
 
 use App\Support\MenuIcon;
+use Illuminate\Database\Eloquent\Builder;
 use Illuminate\Database\Eloquent\Model;
 use Illuminate\Database\Eloquent\SoftDeletes;
 
@@ -34,6 +35,16 @@ class Product extends Model
         return $this->hasMany(ProductStorePrice::class);
     }
 
+    public function storeArchives()
+    {
+        return $this->hasMany(ProductStoreArchive::class);
+    }
+
+    public function scopeWithoutStoreArchive(Builder $query, int $storeId): Builder
+    {
+        return $query->whereDoesntHave('storeArchives', fn (Builder $archives) => $archives->where('store_id', $storeId));
+    }
+
     public function prices()
     {
         return $this->hasMany(ProductPrice::class)->orderBy('position')->orderBy('id');
@@ -59,6 +70,16 @@ class Product extends Model
     public function isAvailableAt(?int $storeId): bool
     {
         return $this->storePriceFor($storeId)?->is_available ?? true;
+    }
+
+    public function purchasePriceAt(?int $storeId): float
+    {
+        return (float) ($this->storePriceFor($storeId)?->purchase_price ?? $this->purchase_price);
+    }
+
+    public function minimumStockAt(?int $storeId): int
+    {
+        return (int) ($this->storePriceFor($storeId)?->minimum_stock ?? $this->minimum_stock);
     }
 
     /**

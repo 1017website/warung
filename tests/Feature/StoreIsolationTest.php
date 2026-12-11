@@ -2,6 +2,7 @@
 
 namespace Tests\Feature;
 
+use App\Models\ConnectedDevice;
 use App\Models\Expense;
 use App\Models\Product;
 use App\Models\Purchase;
@@ -224,6 +225,32 @@ class StoreIsolationTest extends TestCase
         $this->actingAs($cashier)->delete("/transaksi/{$foreign->id}", ['reason' => 'coba batalkan'])->assertNotFound();
         $this->actingAs($cashier)->delete("/pengeluaran/{$foreignExpense->id}")->assertNotFound();
         $this->assertDatabaseHas('expenses', ['id' => $foreignExpense->id, 'deleted_at' => null]);
+    }
+
+    public function test_single_store_view_limits_expense_and_settings_changes_even_for_superadmin(): void
+    {
+        ['tenant' => $tenant, 'melati' => $melati, 'kenanga' => $kenanga] = $this->setupTwoStores();
+        $admin = $this->makeUser($tenant, $melati, 'superadmin');
+        $expense = Expense::create([
+            'tenant_id' => $tenant->id, 'store_id' => $kenanga->id, 'user_id' => $admin->id, 'category' => 'Others',
+            'description' => 'Tagihan cabang lain', 'amount' => 250000, 'expense_date' => today(), 'report_type' => 'real',
+        ]);
+        $sharedPrinter = ConnectedDevice::create([
+            'tenant_id' => $tenant->id, 'name' => 'Printer bersama', 'type' => 'receipt_printer', 'status' => 'active',
+        ]);
+
+        $this->actingAs($admin)->withSession(['store_id' => $melati->id, 'view_scope' => 'store']);
+        $this->delete(route('expenses.destroy', $expense))->assertNotFound();
+        $this->assertNotSoftDeleted($expense);
+        $this->post(route('settings.brand'), ['store_id' => $kenanga->id, 'business_name' => 'Nama yang salah'])->assertNotFound();
+        $this->post(route('settings.brand'), ['store_id' => $melati->id, 'business_name' => 'Nama Melati'])->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('stores', ['id' => $melati->id, 'business_name' => 'Nama Melati']);
+        $this->assertDatabaseMissing('stores', ['id' => $kenanga->id, 'business_name' => 'Nama yang salah']);
+        $this->delete(route('settings.device.destroy', $sharedPrinter))->assertNotFound();
+        $this->post(route('settings.device'), ['name' => 'Printer lokal', 'type' => 'receipt_printer'])
+            ->assertSessionHasNoErrors();
+        $this->assertDatabaseHas('connected_devices', ['name' => 'Printer lokal', 'store_id' => $melati->id]);
+        $this->assertDatabaseHas('connected_devices', ['id' => $sharedPrinter->id, 'store_id' => null]);
     }
 
     public function test_ops_admin_cannot_edit_purchase_of_another_store(): void

@@ -359,7 +359,7 @@ class OctoberRevisionTest extends TestCase
     {
         ['tenant' => $tenant, 'admin' => $admin, 'store' => $store] = $this->setupWarung();
 
-        $this->actingAs($admin)->post('/produk/import', ['file' => $this->outletWorkbook()])
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => $this->outletWorkbook()])
             ->assertRedirect()->assertSessionHas('success', fn ($message) => str_contains($message, '4 menu baru') && str_contains($message, '4 bahan baku baru'))
             ->assertSessionHas('import_notes', fn ($notes) => str_contains($notes[0], 'MENTAH baris 5'));
 
@@ -390,12 +390,12 @@ class OctoberRevisionTest extends TestCase
     public function test_reimporting_outlet_workbook_updates_without_duplicates_and_sets_stock(): void
     {
         ['tenant' => $tenant, 'admin' => $admin, 'store' => $store] = $this->setupWarung();
-        $this->actingAs($admin)->post('/produk/import', ['file' => $this->outletWorkbook()])->assertRedirect();
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => $this->outletWorkbook()])->assertRedirect();
         $size2Id = Product::where('name', 'Ayam Bakar Negeri Size 2')->value('id');
         Product::where('sku', 'BA-03')->where('product_type', 'ingredient')->update(['minimum_stock' => 7]);
 
         // Baris baru dengan SKU bersama + kolom stok; urutan menu lama tetap dikenali lewat nama.
-        $this->actingAs($admin)->post('/produk/import', ['file' => $this->outletWorkbook([[5, 'Ayam Goreng Negeri Size 1', 'pcs', 'MAKANAN', 'BA-04', null, 12000, 17142.85714, 20]], true)])
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => $this->outletWorkbook([[5, 'Ayam Goreng Negeri Size 1', 'pcs', 'MAKANAN', 'BA-04', null, 12000, 17142.85714, 20]], true)])
             ->assertSessionHas('success', fn ($message) => str_contains($message, '1 menu baru') && str_contains($message, '4 menu diperbarui') && str_contains($message, 'stok 1 produk'));
 
         $this->assertSame(5, Product::where('tenant_id', $tenant->id)->where('product_type', 'menu')->where('sku', '!=', 'AB-1')->count());
@@ -422,7 +422,7 @@ class OctoberRevisionTest extends TestCase
         $path = tempnam(sys_get_temp_dir(), 'legacy').'.xlsx';
         (new Xlsx($book))->save($path);
 
-        $this->actingAs($admin)->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true)])
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true)])
             ->assertSessionHas('success', '2 produk berhasil diimpor/diperbarui.');
         $this->assertSame(['ingredient', 'menu'], Product::where('sku', 'GULA')->orderBy('product_type')->pluck('product_type')->all());
     }
@@ -455,7 +455,7 @@ class OctoberRevisionTest extends TestCase
         $book = IOFactory::load($outlet->getRealPath());
         $this->assertSame(['Petunjuk', 'MATANG', 'MENTAH', 'SUPPORT', 'CV'], $book->getSheetNames());
         $this->assertSame(['NO', 'NAMA PRODUK', 'SATUAN', 'KATEGORI', 'SKU', 'BARCODE', 'MIN STOK', 'STOK'], $book->getSheetByName('MENTAH')->rangeToArray('A1:H1')[0]);
-        $this->actingAs($admin)->post('/produk/import', ['file' => $outlet])
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => $outlet])
             ->assertSessionHas('success', 'Impor workbook outlet selesai: 1 menu baru, 0 menu diperbarui; stok 1 produk disetel.');
         $this->assertEquals(10000, Product::where('sku', 'MN-77')->value('online_selling_price'));
         $this->assertFalse(Product::where('name', 'Ayam Bakar Negeri Size 1')->exists());
@@ -463,7 +463,7 @@ class OctoberRevisionTest extends TestCase
         // Format standar: kolom sama dengan Download Excel.
         $standard = $this->filledTemplate($admin, 'standard', 'Produk', ['GULA-01', null, 'Gula Pasir', 'ingredient', 'Kering', 'kg', 15000, 0, 0, 3, null, 8]);
         $this->assertSame(['Petunjuk', 'Produk', 'Harga Warung', 'Pilihan Harga'], IOFactory::load($standard->getRealPath())->getSheetNames());
-        $this->actingAs($admin)->post('/produk/import', ['file' => $standard])->assertSessionHas('success', '1 produk berhasil diimpor/diperbarui.');
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => $standard])->assertSessionHas('success', '1 produk berhasil diimpor/diperbarui.');
         $this->assertSame('ingredient', Product::where('sku', 'GULA-01')->value('product_type'));
     }
 }

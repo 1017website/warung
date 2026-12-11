@@ -4,7 +4,7 @@
 <div class="page-head">
     <div>
         <h1><i class="bi bi-person-vcard"></i> Membership & deposit</h1>
-        <p>Alur kartu: cetak kartu lebih dulu, scan saat pendaftaran, lengkapi data, lalu serahkan ke member.</p>
+        <p>Profil, kartu, dan saldo berlaku di semua warung usaha ini. Riwayat top up mencatat warung tempat pembayaran diterima.</p>
     </div>
     <div class="actions">
         <a class="btn btn-outline" href="{{ route('members.export') }}"><i class="bi bi-file-earmark-excel"></i> Download Excel</a>

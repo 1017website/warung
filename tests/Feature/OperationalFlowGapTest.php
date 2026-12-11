@@ -194,8 +194,10 @@ class OperationalFlowGapTest extends TestCase
             'role' => User::CASHIER, 'is_active' => true, 'password' => 'password',
         ]);
 
-        $this->actingAs($admin)->delete("/produk/{$menu->id}")->assertRedirect();
-        $this->actingAs($admin)->post("/produk/{$menu->id}/restore")->assertRedirect();
+        $menu->update(['is_active' => false]);
+        $menu->delete();
+        $this->actingAs($admin)->withSession(['store_id' => $store->id, 'view_scope' => 'consolidated'])
+            ->post("/produk/{$menu->id}/restore", ['archive_store_id' => 'all'])->assertRedirect()->assertSessionHasNoErrors();
         $this->assertDatabaseHas('products', ['id' => $menu->id, 'deleted_at' => null, 'is_active' => true]);
 
         $this->actingAs($admin)->patch("/pengaturan/pengguna/{$cashier->id}/status", ['is_active' => 0])->assertRedirect();

@@ -16,7 +16,7 @@ use App\Models\MemberCard;
 use App\Models\Product;
 use App\Models\ProductPrice;
 use App\Models\ProductStock;
-use App\Models\ProductStorePrice;
+use App\Models\ProductStoreArchive;
 use App\Models\Purchase;
 use App\Models\Reservation;
 use App\Models\Role;
@@ -165,7 +165,7 @@ class WarungController extends Controller
     private function requestedSettingsStore(Request $request): Store
     {
         $storeId = (int) $request->input('store_id', $this->storeId());
-        $this->assertStoreAccess($storeId);
+        $this->assertStoreWriteScope($storeId);
 
         return Store::with('tenant')->where('tenant_id', $this->tenantId())->findOrFail($storeId);
     }
@@ -173,6 +173,17 @@ class WarungController extends Controller
     private function assertStoreAccess(?int $storeId): void
     {
         abort_unless(auth()->user()->canAccessStore($storeId), 404);
+    }
+
+    private function assertStoreWriteScope(?int $storeId): void
+    {
+        $this->assertStoreAccess($storeId);
+        abort_unless($this->isConsolidated() || $storeId === $this->storeId(), 404);
+    }
+
+    private function requireConsolidated(): void
+    {
+        abort_unless($this->isConsolidated(), 422, 'Buka Consolidated · Semua warung untuk mengubah data bersama.');
     }
 
     private function view(string $name, array $data = [])
@@ -358,7 +369,7 @@ class WarungController extends Controller
         $transactionCount = (clone $transactions)->count();
         $expenses = $expensesQuery->sum('amount');
 
-        $ingredientLowStocks = ProductStock::with(['product', 'store'])->whereHas('product', fn ($q) => $q->where('tenant_id', $this->tenantId())->where('product_type', 'ingredient'));
+        $ingredientLowStocks = ProductStock::with(['product.storePrices', 'store'])->whereHas('product', fn ($q) => $q->where('tenant_id', $this->tenantId())->where('product_type', 'ingredient'));
         $menuLowStocks = DailyMenuStock::with(['product', 'store'])->whereDate('stock_date', $today)
             ->whereHas('product', fn ($q) => $q->where('tenant_id', $this->tenantId())->where('product_type', 'menu'));
         if (! $this->isConsolidated()) {
@@ -366,7 +377,7 @@ class WarungController extends Controller
             $menuLowStocks->where('store_id', $this->storeId());
         }
         $lowStocks = $ingredientLowStocks->get()->concat($menuLowStocks->get())
-            ->filter(fn ($stock) => $stock->quantity <= $stock->product->minimum_stock)->sortBy('quantity')->take(8);
+            ->filter(fn ($stock) => $stock->quantity <= $stock->product->minimumStockAt($stock->store_id))->sortBy('quantity')->take(8);
         $latest = (clone $transactions)->with(['member', 'store'])->latest('transacted_at')->take(8)->get();
         $week = collect(range(6, 0))->map(function ($days) {
             $query = Transaction::where('tenant_id', $this->tenantId())->where('status', 'completed')->where('transaction_type', 'sale');
@@ -386,7 +397,8 @@ class WarungController extends Controller
         $this->prepareDailyMenuStocks();
         $storeId = $this->storeId();
         $products = Product::with(['category', 'storePrices' => fn ($q) => $q->where('store_id', $storeId), 'prices', 'dailyStocks' => fn ($q) => $q->where('store_id', $storeId)->whereDate('stock_date', today())])
-            ->where('tenant_id', $this->tenantId())->where('product_type', 'menu')->where('is_active', true)->orderBy('name')->get()
+            ->where('tenant_id', $this->tenantId())->where('product_type', 'menu')->where('is_active', true)
+            ->withoutStoreArchive($storeId)->orderBy('name')->get()
             ->filter(fn (Product $product) => $product->isAvailableAt($storeId))->values();
         $categories = Category::where('tenant_id', $this->tenantId())->whereIn('id', $products->pluck('category_id')->filter()->unique())->orderBy('name')->get();
         $members = Member::where('tenant_id', $this->tenantId())->where('is_active', true)->orderBy('name')->get();
@@ -532,6 +544,9 @@ class WarungController extends Controller
             $product = Product::with(['category', 'storePrices' => fn ($q) => $q->where('store_id', $storeId), 'prices'])
                 ->where('tenant_id', $this->tenantId())->where('product_type', 'menu')->where('is_active', true)->lockForUpdate()->find($line['id']);
             abort_unless($product, 422, 'Ada menu di keranjang yang sudah tidak aktif atau diarsipkan. Hapus menu tersebut dari keranjang lalu coba lagi.');
+            // Baca arsip setelah mengunci produk agar melihat perubahan terakhir saat checkout bersamaan dengan pengarsipan.
+            $archive = $product->storeArchives()->where('store_id', $storeId)->lockForUpdate()->first();
+            abort_if($archive, 422, "Menu {$product->name} diarsipkan di warung ini.");
             abort_unless($product->isAvailableAt($storeId), 422, "Menu {$product->name} tidak dijual di cabang ini.");
             $stock = $this->menuStockForDate($product->id);
             // A normal refresh can read an older MySQL repeatable-read snapshot.
@@ -549,7 +564,7 @@ class WarungController extends Controller
                 'price_id' => $priceOption?->id, 'label' => $priceOption?->label,
                 'name' => $product->name.($priceOption ? ' ('.$priceOption->label.')' : ''),
                 'category' => $product->category?->name ?? 'Umum', 'price' => $price,
-                'cost' => (float) $product->purchase_price, 'subtotal' => $price * (float) $line['qty'], 'custom' => false,
+                'cost' => $product->purchasePriceAt($storeId), 'subtotal' => $price * (float) $line['qty'], 'custom' => false,
             ];
         })->values();
 
@@ -1020,6 +1035,7 @@ class WarungController extends Controller
     {
         $priceStores = $this->stores();
         $consolidated = $this->isConsolidated();
+        $priceStoreId = $consolidated ? null : $this->storeId();
         $this->prepareDailyMenuStocks($consolidated ? $priceStores->pluck('id')->all() : null);
         $filters = $request->validate(['q' => 'nullable|string|max:80', 'type' => ['nullable', Rule::in(['menu', 'ingredient'])], 'category' => 'nullable|integer']);
         // Pencarian di server: katalog outlet berisi ratusan produk sehingga tidak cukup mencari di halaman aktif.
@@ -1032,6 +1048,7 @@ class WarungController extends Controller
             ->withSum(['stocks as warehouse_stock' => fn ($q) => $q->where('store_id', $this->storeId())], 'quantity')
             ->withSum(['dailyStocks as daily_stock' => fn ($q) => $q->where('store_id', $this->storeId())->whereDate('stock_date', today())], 'quantity')
             ->where('tenant_id', $this->tenantId())
+            ->when($priceStoreId !== null, fn ($query) => $query->withoutStoreArchive($priceStoreId))
             ->when($filters['q'] ?? null, fn ($query, $q) => $query->where(fn ($inner) => $inner->where('name', 'like', "%{$q}%")->orWhere('sku', 'like', "%{$q}%")->orWhere('ingredient_sku', 'like', "%{$q}%")->orWhere('barcode', 'like', "%{$q}%")))
             ->when($filters['type'] ?? null, fn ($query, $type) => $query->where('product_type', $type))
             ->when($filters['category'] ?? null, fn ($query, $category) => $query->where('category_id', $category))
@@ -1039,12 +1056,14 @@ class WarungController extends Controller
         $categories = Category::where('tenant_id', $this->tenantId())->orderBy('name')->get();
         $archivedProducts = Product::onlyTrashed()->with('category')
             ->where('tenant_id', $this->tenantId())->latest('deleted_at')->take(20)->get();
+        $storeArchivedProducts = $priceStoreId === null ? collect() : ProductStoreArchive::with(['product' => fn ($query) => $query->withTrashed()])
+            ->where('store_id', $priceStoreId)->whereRelation('product', 'tenant_id', $this->tenantId())
+            ->latest()->get();
         $archivedCategories = Category::onlyTrashed()->where('tenant_id', $this->tenantId())
             ->latest('deleted_at')->take(20)->get();
-        $priceStoreId = $consolidated ? null : $this->storeId();
         $editablePriceStores = $priceStoreId === null ? $priceStores : $priceStores->where('id', $priceStoreId);
 
-        return $this->view('products.index', compact('products', 'categories', 'archivedProducts', 'archivedCategories', 'priceStores', 'priceStoreId', 'editablePriceStores', 'filters'));
+        return $this->view('products.index', compact('products', 'categories', 'archivedProducts', 'storeArchivedProducts', 'archivedCategories', 'priceStores', 'priceStoreId', 'editablePriceStores', 'filters'));
     }
 
     private function validateProductPriceScope(Request $request, ?int $storeId): void
@@ -1058,7 +1077,8 @@ class WarungController extends Controller
     {
         $price = $product->storePrices()->updateOrCreate(['store_id' => $storeId], $values + ['tenant_id' => $product->tenant_id]);
 
-        if ($price->selling_price === null && $price->online_selling_price === null && ($price->is_available ?? true)) {
+        if ($price->selling_price === null && $price->online_selling_price === null
+            && $price->purchase_price === null && $price->minimum_stock === null && ($price->is_available ?? true)) {
             $price->delete();
         }
     }
@@ -1132,7 +1152,7 @@ class WarungController extends Controller
         return back()->with('success', 'Harga '.$product->name.' berhasil diperbarui.');
     }
 
-    private function productData(Request $request, ?Product $product = null, ?int $priceStoreId = null): array
+    private function productData(Request $request, ?Product $product = null): array
     {
         return $request->validate([
             'name' => 'required|string|max:120',
@@ -1142,7 +1162,7 @@ class WarungController extends Controller
             'barcode' => ['nullable', 'string', 'max:80', Rule::unique('products')->where('tenant_id', $this->tenantId())->ignore($product?->id)],
             'category_id' => ['nullable', Rule::exists('categories', 'id')->where('tenant_id', $this->tenantId())->whereNull('deleted_at')],
             'unit' => 'required|string|max:20', 'purchase_price' => 'required|numeric|min:0',
-            'selling_price' => [$priceStoreId === null ? 'required' : 'nullable', 'numeric', 'min:0'],
+            'selling_price' => 'required|numeric|min:0',
             'online_selling_price' => 'nullable|numeric|min:0', 'minimum_stock' => 'required|integer|min:0',
             'product_type' => [$product ? 'nullable' : 'required', Rule::in(['menu', 'ingredient'])], 'initial_stock' => 'nullable|numeric|min:0',
         ]);
@@ -1155,10 +1175,14 @@ class WarungController extends Controller
     private function stockTargetStores(Request $request)
     {
         $stores = $this->stores();
+        if (! $this->isConsolidated()) {
+            $stores = $stores->where('id', $this->storeId());
+        }
         $data = $request->validate([
+            'stock_scope' => ['sometimes', 'required', Rule::in([$this->isConsolidated() ? 'all' : $this->storeId()])],
             'stock_store_ids' => ['nullable', 'array'],
             'stock_store_ids.*' => ['integer', Rule::in($stores->pluck('id')->all())],
-        ], [], ['stock_store_ids.*' => 'warung tujuan stok']);
+        ], ['stock_scope.in' => 'Pilihan warung sudah berubah. Buka kembali form sebelum menyimpan.'], ['stock_store_ids.*' => 'warung tujuan stok']);
         $ids = array_map('intval', $data['stock_store_ids'] ?? []);
 
         return $ids ? $stores->whereIn('id', $ids)->values() : $stores->where('id', $this->storeId())->values();
@@ -1166,6 +1190,7 @@ class WarungController extends Controller
 
     public function storeProduct(Request $request)
     {
+        $this->requireConsolidated();
         $data = $this->productData($request);
         $targets = $this->stockTargetStores($request);
         $initial = $data['initial_stock'] ?? 0;
@@ -1188,21 +1213,23 @@ class WarungController extends Controller
     public function updateProduct(Request $request, Product $product)
     {
         abort_unless($product->tenant_id === $this->tenantId(), 404);
-        $priceStoreId = $product->product_type === 'menu' && ! $this->isConsolidated() ? $this->storeId() : null;
-        $this->validateProductPriceScope($request, $priceStoreId);
-        $data = $this->productData($request, $product, $priceStoreId);
-        unset($data['initial_stock'], $data['product_type']);
-        if ($priceStoreId === null) {
+        $storeId = $this->isConsolidated() ? null : $this->storeId();
+        $this->validateProductPriceScope($request, $storeId);
+        if ($storeId === null) {
+            $data = $this->productData($request, $product);
+            unset($data['initial_stock'], $data['product_type']);
             $data['online_selling_price'] = $data['online_selling_price'] ?? $data['selling_price'];
             $product->update($data);
         } else {
-            $priceFields = ['selling_price', 'online_selling_price'];
-            DB::transaction(function () use ($product, $data, $priceFields, $priceStoreId) {
+            $rules = ['purchase_price' => 'nullable|numeric|min:0', 'minimum_stock' => 'nullable|integer|min:0'];
+            if ($product->product_type === 'menu') {
+                $rules += ['selling_price' => 'nullable|numeric|min:0', 'online_selling_price' => 'nullable|numeric|min:0'];
+            }
+            $values = $request->validate($rules);
+            DB::transaction(function () use ($product, $storeId, $values) {
                 $lockedProduct = Product::whereKey($product->id)->lockForUpdate()->firstOrFail();
-                $lockedProduct->update(Arr::except($data, $priceFields));
-                $prices = Arr::only($data, $priceFields);
-                if ($prices !== []) {
-                    $this->saveStoreProductPrice($lockedProduct, $priceStoreId, $prices);
+                if ($values !== []) {
+                    $this->saveStoreProductPrice($lockedProduct, $storeId, $values);
                 }
             });
         }
@@ -1210,28 +1237,72 @@ class WarungController extends Controller
         return back()->with('success', 'Produk berhasil diperbarui.');
     }
 
-    public function destroyProduct(int $product)
+    private function validateProductArchiveScope(Request $request, ?int $storeId): void
     {
-        // A repeated/double submission remains harmless instead of turning a
-        // successful archive into a 404 page.
-        $product = Product::withTrashed()->where('tenant_id', $this->tenantId())->findOrFail($product);
-        if ($product->trashed()) {
+        $message = 'Pilihan warung sudah berubah. Buka kembali halaman Produk sebelum melanjutkan.';
+        $request->validate([
+            'archive_store_id' => [$storeId === null ? 'present' : 'sometimes', 'required', Rule::in([$storeId ?? 'all'])],
+        ], ['archive_store_id.present' => $message, 'archive_store_id.in' => $message]);
+    }
+
+    public function destroyProduct(Request $request, int $product)
+    {
+        $storeId = $this->isConsolidated() ? null : $this->storeId();
+        $this->validateProductArchiveScope($request, $storeId);
+
+        $archived = DB::transaction(function () use ($product, $storeId) {
+            $product = Product::withTrashed()->where('tenant_id', $this->tenantId())->lockForUpdate()->findOrFail($product);
+            if ($product->trashed()) {
+                return false;
+            }
+
+            if ($storeId !== null) {
+                return $product->storeArchives()->firstOrCreate(['store_id' => $storeId])->wasRecentlyCreated;
+            }
+
+            $product->update(['is_active' => false]);
+            $product->delete();
+
+            return true;
+        });
+
+        if (! $archived) {
             return back()->with('success', 'Produk sudah berada di arsip.');
         }
 
-        $product->update(['is_active' => false]);
-        $product->delete();
+        $scope = $storeId === null ? 'semua warung' : $this->activeStoreRecord()->name;
 
-        return back()->with('success', 'Produk dipindahkan ke arsip.');
+        return back()->with('success', 'Produk diarsipkan di '.$scope.'.');
     }
 
-    public function restoreProduct(int $product)
+    public function restoreProduct(Request $request, int $product)
     {
-        $product = Product::withTrashed()->where('tenant_id', $this->tenantId())->findOrFail($product);
-        $product->restore();
-        $product->update(['is_active' => true]);
+        $restoreAll = $request->input('archive_store_id') === 'all' || $this->isConsolidated();
+        if ($restoreAll) {
+            $this->requireConsolidated();
+        }
+        $storeId = $restoreAll ? null : $this->storeId();
+        $this->validateProductArchiveScope($request, $storeId);
 
-        return back()->with('success', 'Produk '.$product->name.' berhasil dipulihkan.');
+        $restored = DB::transaction(function () use ($product, $storeId) {
+            $product = Product::withTrashed()->where('tenant_id', $this->tenantId())->lockForUpdate()->findOrFail($product);
+            if ($storeId !== null) {
+                abort_if($product->trashed(), 422, 'Produk berada di arsip semua warung.');
+
+                return $product->storeArchives()->where('store_id', $storeId)->delete() > 0;
+            }
+
+            if (! $product->trashed()) {
+                return false;
+            }
+
+            $product->restore();
+            $product->update(['is_active' => true]);
+
+            return true;
+        });
+
+        return back()->with('success', $restored ? 'Produk berhasil dipulihkan.' : 'Produk sudah berada di daftar aktif.');
     }
 
     private function categoryData(Request $request, ?Category $category = null): array
@@ -1245,6 +1316,7 @@ class WarungController extends Controller
 
     public function storeCategory(Request $request)
     {
+        $this->requireConsolidated();
         Category::create($this->categoryData($request) + ['tenant_id' => $this->tenantId()]);
 
         return back()->with('success', 'Kategori produk berhasil ditambahkan.');
@@ -1253,6 +1325,7 @@ class WarungController extends Controller
     public function updateCategory(Request $request, Category $category)
     {
         abort_unless($category->tenant_id === $this->tenantId(), 404);
+        $this->requireConsolidated();
         $category->update($this->categoryData($request, $category));
 
         return back()->with('success', 'Kategori produk berhasil diperbarui.');
@@ -1261,6 +1334,7 @@ class WarungController extends Controller
     public function destroyCategory(Category $category)
     {
         abort_unless($category->tenant_id === $this->tenantId(), 404);
+        $this->requireConsolidated();
         abort_if($category->products()->where('is_active', true)->exists(), 422, 'Kategori masih digunakan produk aktif. Pindahkan produknya terlebih dahulu.');
         $category->delete();
 
@@ -1269,6 +1343,7 @@ class WarungController extends Controller
 
     public function restoreCategory(int $category)
     {
+        $this->requireConsolidated();
         $category = Category::withTrashed()->where('tenant_id', $this->tenantId())->findOrFail($category);
         $category->restore();
 
@@ -1277,13 +1352,14 @@ class WarungController extends Controller
 
     public function exportProducts()
     {
+        $storeId = $this->isConsolidated() ? null : $this->storeId();
         $spreadsheet = new Spreadsheet;
         $sheet = $spreadsheet->getActiveSheet();
         $sheet->setTitle('Produk');
         $headers = ['SKU', 'Barcode', 'Nama', 'Jenis', 'Kategori', 'Satuan', 'Harga Beli', 'Harga Normal', 'Harga Online', 'Stok Minimum', 'Ikon'];
         $sheet->fromArray($headers, null, 'A1');
         $storeSheet = $spreadsheet->createSheet()->setTitle('Harga Warung');
-        $storeSheet->fromArray(['SKU', 'Nama Produk', 'Kode Warung', 'Nama Warung', 'Dijual', 'Harga Normal', 'Harga Online'], null, 'A1');
+        $storeSheet->fromArray(['SKU', 'Nama Produk', 'Kode Warung', 'Nama Warung', 'Dijual', 'Harga Normal', 'Harga Online', 'Harga Beli', 'Stok Minimum', 'Jenis'], null, 'A1');
         $priceSheet = $spreadsheet->createSheet()->setTitle('Pilihan Harga');
         $priceSheet->fromArray(['SKU', 'Nama Produk', 'Nama Harga', 'Harga', 'Harga Online', 'Kode Warung'], null, 'A1');
         $stores = Store::where('tenant_id', $this->tenantId())->pluck('code', 'id');
@@ -1291,23 +1367,27 @@ class WarungController extends Controller
         // SKU dan barcode ditulis sebagai teks: angka panjang tidak menjadi 8,99E+12
         // di Excel dan nol di depan SKU tidak hilang saat file diimpor kembali.
         Product::with(['category', 'storePrices.store', 'prices'])->where('tenant_id', $this->tenantId())->orderBy('name')->orderBy('id')
-            ->each(function (Product $product) use ($sheet, $storeSheet, $priceSheet, $stores, &$row, &$storeRow, &$priceRow) {
+            ->when($storeId !== null, fn ($query) => $query->withoutStoreArchive($storeId))
+            ->each(function (Product $product) use ($sheet, $storeSheet, $priceSheet, $stores, $storeId, &$row, &$storeRow, &$priceRow) {
                 $sheet->setCellValueExplicit('A'.$row, $product->sku, DataType::TYPE_STRING);
                 $sheet->setCellValueExplicit('B'.$row, (string) $product->barcode, DataType::TYPE_STRING);
-                $sheet->fromArray([[$product->name, $product->product_type, $product->category?->name, $product->unit, (float) $product->purchase_price, (float) $product->selling_price, (float) $product->online_selling_price, $product->minimum_stock, $product->icon]], null, 'C'.$row++);
-                foreach ($product->storePrices as $price) {
+                $data = $storeId === null ? $product : $product->storePriceFor($storeId);
+                $sheet->fromArray([[$product->name, $product->product_type, $product->category?->name, $product->unit,
+                    $data?->purchase_price, $data?->selling_price, $data?->online_selling_price, $data?->minimum_stock, $product->icon]], null, 'C'.$row++, true);
+                foreach ($product->storePrices->when($storeId !== null, fn ($prices) => $prices->where('store_id', $storeId)) as $price) {
                     $storeSheet->setCellValueExplicit('A'.$storeRow, $product->sku, DataType::TYPE_STRING);
                     $storeSheet->setCellValueExplicit('C'.$storeRow, (string) $price->store?->code, DataType::TYPE_STRING);
                     $storeSheet->fromArray([[$product->name]], null, 'B'.$storeRow);
-                    $storeSheet->fromArray([[$price->store?->name, $price->is_available ? 'Ya' : 'Tidak', $price->selling_price === null ? null : (float) $price->selling_price, $price->online_selling_price === null ? null : (float) $price->online_selling_price]], null, 'D'.$storeRow++);
+                    $storeSheet->fromArray([[$price->store?->name, $price->is_available ? 'Ya' : 'Tidak',
+                        $price->selling_price, $price->online_selling_price, $price->purchase_price, $price->minimum_stock, $product->product_type]], null, 'D'.$storeRow++, true);
                 }
-                foreach ($product->prices as $price) {
+                foreach ($product->prices->when($storeId !== null, fn ($prices) => $prices->where('store_id', $storeId)) as $price) {
                     $priceSheet->setCellValueExplicit('A'.$priceRow, $product->sku, DataType::TYPE_STRING);
                     $priceSheet->fromArray([[$product->name, $price->label, (float) $price->price, $price->online_price === null ? null : (float) $price->online_price]], null, 'B'.$priceRow);
                     $priceSheet->setCellValueExplicit('F'.$priceRow++, (string) ($stores[$price->store_id] ?? ''), DataType::TYPE_STRING);
                 }
             });
-        foreach ([[$sheet, 'K', 'G'], [$storeSheet, 'G', 'F'], [$priceSheet, 'F', 'D']] as [$target, $lastColumn, $firstMoney]) {
+        foreach ([[$sheet, 'K', 'G'], [$storeSheet, 'J', 'F'], [$priceSheet, 'F', 'D']] as [$target, $lastColumn, $firstMoney]) {
             $target->getStyle('A1:'.$lastColumn.'1')->getFont()->setBold(true);
             $target->freezePane('A2');
             foreach (range('A', $lastColumn) as $column) {
@@ -1316,6 +1396,7 @@ class WarungController extends Controller
             $target->getStyle($firstMoney.'2:'.$lastColumn.max(2, $target->getHighestRow()))->getNumberFormat()->setFormatCode('#,##0');
         }
         $sheet->getStyle('J2:K'.max(2, $sheet->getHighestRow()))->getNumberFormat()->setFormatCode('General');
+        $storeSheet->getStyle('J2:J'.max(2, $storeSheet->getHighestRow()))->getNumberFormat()->setFormatCode('General');
         $priceSheet->getStyle('F2:F'.max(2, $priceSheet->getHighestRow()))->getNumberFormat()->setFormatCode('@');
         $spreadsheet->setActiveSheetIndex(0);
 
@@ -1353,13 +1434,16 @@ class WarungController extends Controller
     {
         abort_unless(array_key_exists($format, ImportTemplate::FORMATS), 404);
 
-        return SpreadsheetDownload::response(ImportTemplate::workbook($format, $this->stores()), ImportTemplate::FORMATS[$format]['filename']);
+        $stores = $this->isConsolidated() ? $this->stores() : $this->stores()->where('id', $this->storeId());
+
+        return SpreadsheetDownload::response(ImportTemplate::workbook($format, $stores), ImportTemplate::FORMATS[$format]['filename']);
     }
 
     public function importProducts(Request $request)
     {
         $request->validate(['file' => 'required|file|mimes:xlsx,xls,csv,txt|max:5120']);
         $targets = $this->stockTargetStores($request);
+        $storeId = $this->isConsolidated() ? null : $this->storeId();
         $file = $request->file('file');
         if (in_array(strtolower($file->getClientOriginalExtension()), ['csv', 'txt'], true)) {
             // CSV dibaca sebagai teks: "12.500" tidak berubah menjadi 12,5 dan SKU 000777 tetap utuh.
@@ -1371,59 +1455,44 @@ class WarungController extends Controller
         }
         // Workbook outlet (sheet MATANG/MENTAH/SUPPORT/CV atau file "Stok ...") memakai format sendiri.
         if (OutletCatalogImporter::detects($book)) {
-            $result = (new OutletCatalogImporter($this->tenantId(), $targets->pluck('id')->all(), (int) auth()->id()))->import($book);
+            $result = (new OutletCatalogImporter($this->tenantId(), $targets->pluck('id')->all(), (int) auth()->id(), $storeId))->import($book);
             $book->disconnectWorksheets();
+            $scope = $storeId === null ? '' : ' Warung: '.$this->activeStoreRecord()->name.'.';
 
-            return back()->with('success', $result['message'])->with('import_notes', $result['notes']);
+            return back()->with('success', $result['message'].$scope)->with('import_notes', $result['notes']);
         }
         $aliases = [
             'jenis' => 'product_type', 'nama' => 'name', 'kategori' => 'category', 'satuan' => 'unit',
             'harga_beli' => 'purchase_price', 'harga_normal' => 'selling_price', 'harga_jual' => 'selling_price',
             'harga_online' => 'online_selling_price', 'stok_minimum' => 'minimum_stock', 'stok_awal' => 'initial_stock', 'ikon' => 'icon',
         ];
-        $records = $this->sheetRecords($book->getSheetByName('Produk') ?? $book->getSheet(0), $aliases);
+        $productSheet = $book->getSheetByName('Produk');
+        $firstSheet = $book->getSheet(0);
+        if (! $productSheet && ! in_array(Str::lower($firstSheet->getTitle()), ['petunjuk', 'harga warung', 'pilihan harga'], true)) {
+            $productSheet = $firstSheet;
+        }
+        $records = $this->sheetRecords($productSheet, $aliases);
         $storeRecords = $this->sheetRecords($book->getSheetByName('Harga Warung'));
         $priceRecords = $this->sheetRecords($book->getSheetByName('Pilihan Harga'));
         $book->disconnectWorksheets();
         $count = 0;
         $notes = [];
-        DB::transaction(function () use ($records, $storeRecords, $priceRecords, $targets, &$count, &$notes) {
+        DB::transaction(function () use ($records, $storeRecords, $priceRecords, $targets, $storeId, &$count, &$notes) {
             foreach ($records as $record) {
                 $sku = $this->sheetText($record->get('sku'));
                 $name = $this->sheetText($record->get('name'));
-                if ($sku === '' || $name === '') {
+                if ($sku === '' || ($storeId === null && $name === '')) {
                     continue;
                 }
-                $categoryId = null;
-                if ($category = $this->sheetText($record->get('category'))) {
-                    // Kategori yang diarsipkan dipulihkan; membuat ulang akan bentrok dengan unique (tenant, nama).
-                    $categoryRow = Category::withTrashed()->firstOrNew(['tenant_id' => $this->tenantId(), 'name' => $category], ['color' => '#78978a']);
-                    if ($categoryRow->trashed()) {
-                        $categoryRow->restore();
-                    }
-                    $categoryRow->save();
-                    $categoryId = $categoryRow->id;
-                }
-                $icon = $this->sheetText($record->get('icon'));
-                $icon = $icon !== '' && Validator::make(['icon' => $icon], ['icon' => MenuIcon::rules()])->passes() ? $icon : null;
-                $sellingPrice = $this->sheetNumber($record->get('selling_price')) ?? 0;
                 $productType = in_array(Str::lower($this->sheetText($record->get('product_type'))), ['ingredient', 'bahan baku', 'bahan'], true) ? 'ingredient' : 'menu';
-                $existing = Product::withTrashed()->where('tenant_id', $this->tenantId())->where('product_type', $productType)->where('sku', $sku)->first();
-                // Barcode unik per tenant: barcode milik produk lain tidak dipindahkan agar import tidak gagal total.
-                $barcode = $this->sheetText($record->get('barcode')) ?: null;
-                if ($barcode && ($owner = Product::withTrashed()->where('tenant_id', $this->tenantId())->where('barcode', $barcode)->where('id', '!=', $existing?->id ?? 0)->first())) {
-                    $notes[] = "barcode {$barcode} sudah dipakai {$owner->name}";
-                    $barcode = $existing?->barcode;
+                $product = $storeId === null
+                    ? $this->importCatalogProduct($record, $sku, $name, $productType, $notes)
+                    : $this->importStoreProduct($record, $sku, $productType, $storeId);
+                if ($product === null) {
+                    $notes[] = "SKU {$sku} dilewati. Produk baru atau arsip semua warung dikelola dari Consolidated.";
+
+                    continue;
                 }
-                $product = Product::withTrashed()->updateOrCreate(
-                    ['tenant_id' => $this->tenantId(), 'product_type' => $productType, 'sku' => $sku],
-                    ['name' => $name, 'barcode' => $barcode, 'category_id' => $categoryId,
-                        'unit' => $this->sheetText($record->get('unit')) ?: 'pcs', 'purchase_price' => $this->sheetNumber($record->get('purchase_price')) ?? 0,
-                        'selling_price' => $sellingPrice, 'online_selling_price' => $this->sheetNumber($record->get('online_selling_price')) ?: $sellingPrice,
-                        'minimum_stock' => (int) ($this->sheetNumber($record->get('minimum_stock')) ?? 0), 'is_active' => true, 'deleted_at' => null]
-                    // Template lama tanpa kolom Ikon tidak menghapus ikon yang sudah dipilih.
-                    + ($record->has('icon') ? ['icon' => $icon] : [])
-                );
                 $initial = (float) ($this->sheetNumber($record->get('initial_stock')) ?? 0);
                 foreach ($targets as $store) {
                     if ($product->product_type === 'menu') {
@@ -1439,38 +1508,116 @@ class WarungController extends Controller
                 $count++;
             }
 
-            $this->importProductPrices($storeRecords, $priceRecords);
+            $this->importProductPrices($storeRecords, $priceRecords, $storeId);
         });
 
-        return back()->with('success', $count.' produk berhasil diimpor/diperbarui'.($targets->count() > 1 ? '; stok masuk ke '.$targets->pluck('name')->join(', ', ' dan ') : '').'.'
+        $scope = $storeId === null ? '' : ' di '.$this->activeStoreRecord()->name;
+
+        return back()->with('success', $count.' produk berhasil diimpor/diperbarui'.$scope.($targets->count() > 1 ? '; stok masuk ke '.$targets->pluck('name')->join(', ', ' dan ') : '').'.'
             .($notes ? ' Catatan: '.implode('; ', array_unique($notes)).'.' : ''));
     }
 
-    /** Sheet Harga Warung dan Pilihan Harga bersifat opsional; baris yang tidak dikenali dilewati. */
-    private function importProductPrices(array $storeRecords, array $priceRecords): void
+    private function importCatalogProduct(Collection $record, string $sku, string $name, string $productType, array &$notes): Product
     {
-        $stores = $this->stores()->keyBy(fn (Store $store) => Str::lower($store->code));
-        $products = Product::where('tenant_id', $this->tenantId())->where('product_type', 'menu')->get()->keyBy('sku');
+        $categoryId = null;
+        if ($category = $this->sheetText($record->get('category'))) {
+            // Kategori yang diarsipkan dipulihkan agar tidak bentrok dengan nama yang sudah ada.
+            $categoryRow = Category::withTrashed()->firstOrNew(['tenant_id' => $this->tenantId(), 'name' => $category], ['color' => '#78978a']);
+            if ($categoryRow->trashed()) {
+                $categoryRow->restore();
+            }
+            $categoryRow->save();
+            $categoryId = $categoryRow->id;
+        }
+        $icon = $this->sheetText($record->get('icon'));
+        $icon = $icon !== '' && Validator::make(['icon' => $icon], ['icon' => MenuIcon::rules()])->passes() ? $icon : null;
+        $sellingPrice = $this->sheetNumber($record->get('selling_price')) ?? 0;
+        $existing = Product::withTrashed()->where('tenant_id', $this->tenantId())->where('product_type', $productType)->where('sku', $sku)->first();
+        $barcode = $this->sheetText($record->get('barcode')) ?: null;
+        if ($barcode && ($owner = Product::withTrashed()->where('tenant_id', $this->tenantId())->where('barcode', $barcode)->where('id', '!=', $existing?->id ?? 0)->first())) {
+            $notes[] = "barcode {$barcode} sudah dipakai {$owner->name}";
+            $barcode = $existing?->barcode;
+        }
+
+        return Product::withTrashed()->updateOrCreate(
+            ['tenant_id' => $this->tenantId(), 'product_type' => $productType, 'sku' => $sku],
+            ['name' => $name, 'barcode' => $barcode, 'category_id' => $categoryId,
+                'unit' => $this->sheetText($record->get('unit')) ?: 'pcs', 'purchase_price' => $this->sheetNumber($record->get('purchase_price')) ?? 0,
+                'selling_price' => $sellingPrice, 'online_selling_price' => $this->sheetNumber($record->get('online_selling_price')) ?: $sellingPrice,
+                'minimum_stock' => (int) ($this->sheetNumber($record->get('minimum_stock')) ?? 0), 'is_active' => true, 'deleted_at' => null]
+            // Template lama tanpa kolom Ikon tidak menghapus ikon yang sudah dipilih.
+            + ($record->has('icon') ? ['icon' => $icon] : [])
+        );
+    }
+
+    private function importStoreProduct(Collection $record, string $sku, string $productType, int $storeId): ?Product
+    {
+        $product = Product::where('tenant_id', $this->tenantId())->where('product_type', $productType)
+            ->where('sku', $sku)->where('is_active', true)->lockForUpdate()->first();
+        if ($product === null) {
+            return null;
+        }
+
+        $minimum = $this->sheetNumber($record->get('minimum_stock'));
+        $values = [
+            'purchase_price' => $this->sheetNumber($record->get('purchase_price')),
+            'minimum_stock' => $minimum === null ? null : (int) $minimum,
+        ];
+        if ($productType === 'menu') {
+            $normal = $this->sheetNumber($record->get('selling_price'));
+            $values += [
+                'selling_price' => $normal,
+                'online_selling_price' => $this->sheetNumber($record->get('online_selling_price')) ?? $normal,
+            ];
+        }
+        $values = array_filter($values, fn ($value) => $value !== null && $value >= 0);
+        if ($values !== []) {
+            $this->saveStoreProductPrice($product, $storeId, $values);
+        }
+
+        return $product;
+    }
+
+    /** Sheet Harga Warung dan Pilihan Harga bersifat opsional; baris yang tidak dikenali dilewati. */
+    private function importProductPrices(array $storeRecords, array $priceRecords, ?int $storeId): void
+    {
+        $stores = $this->stores()->when($storeId !== null, fn ($stores) => $stores->where('id', $storeId))
+            ->keyBy(fn (Store $store) => Str::lower($store->code));
+        $products = Product::where('tenant_id', $this->tenantId())->where('is_active', true)->get()->groupBy('product_type');
+        $menus = ($products->get('menu') ?? collect())->keyBy('sku');
+        $ingredients = ($products->get('ingredient') ?? collect())->keyBy('sku');
         foreach ($storeRecords as $record) {
-            $product = $products->get($this->sheetText($record->get('sku')));
+            $type = Str::lower($this->sheetText($record->get('jenis')));
+            $product = (in_array($type, ['ingredient', 'bahan baku', 'bahan'], true) ? $ingredients : $menus)
+                ->get($this->sheetText($record->get('sku')));
             $store = $stores->get(Str::lower($this->sheetText($record->get('kode_warung'))));
             if (! $product || ! $store) {
                 continue;
             }
             $available = ! in_array(Str::lower($this->sheetText($record->get('dijual'))), ['tidak', 'no', '0', 'false'], true);
-            ProductStorePrice::updateOrCreate(['product_id' => $product->id, 'store_id' => $store->id], [
-                'tenant_id' => $this->tenantId(), 'is_available' => $available,
+            $values = $product->product_type === 'ingredient' ? [] : [
+                'is_available' => $available,
                 'selling_price' => $this->sheetNumber($record->get('harga_normal')),
                 'online_selling_price' => $this->sheetNumber($record->get('harga_online')),
-            ]);
+            ];
+            if ($record->has('harga_beli')) {
+                $values['purchase_price'] = $this->sheetNumber($record->get('harga_beli'));
+            }
+            if ($record->has('stok_minimum')) {
+                $minimum = $this->sheetNumber($record->get('stok_minimum'));
+                $values['minimum_stock'] = $minimum === null ? null : max(0, (int) $minimum);
+            }
+            if ($values !== []) {
+                $this->saveStoreProductPrice($product, $store->id, $values);
+            }
         }
         foreach ($priceRecords as $position => $record) {
-            $product = $products->get($this->sheetText($record->get('sku')));
+            $product = $menus->get($this->sheetText($record->get('sku')));
             $label = $this->sheetText($record->get('nama_harga'));
             $price = $this->sheetNumber($record->get('harga'));
             $storeCode = Str::lower($this->sheetText($record->get('kode_warung')));
             $store = $storeCode === '' ? null : $stores->get($storeCode);
-            if (! $product || $label === '' || $price === null || ($storeCode !== '' && ! $store)) {
+            if (! $product || $label === '' || $price === null || (! $store && ($storeCode !== '' || $storeId !== null))) {
                 continue;
             }
             ProductPrice::updateOrCreate(
@@ -1527,7 +1674,7 @@ class WarungController extends Controller
             : ($records->get($product->id) ?? new InventoryDailyRecord(['opening_quantity' => $opening, 'used_quantity' => 0, 'waste_quantity' => 0]));
         $existedThen = fn ($stock) => $isToday || ! $stock->product->created_at || $stock->product->created_at->lte($endOfDay);
 
-        $ingredientStocks = ProductStock::with('product.category')->where('tenant_id', $this->tenantId())->where('store_id', $this->storeId())
+        $ingredientStocks = ProductStock::with(['product.category', 'product.storePrices' => fn ($q) => $q->where('store_id', $this->storeId())])->where('tenant_id', $this->tenantId())->where('store_id', $this->storeId())
             ->whereHas('product', fn ($q) => $q->where('product_type', 'ingredient'))->orderBy('quantity')->get()->filter($existedThen);
         if (! $isToday) {
             $movedAfter = DB::table('stock_movements')->where('tenant_id', $this->tenantId())->where('store_id', $this->storeId())->where('created_at', '>', $endOfDay)
@@ -1548,11 +1695,11 @@ class WarungController extends Controller
             return $stock;
         });
 
-        $menuStocks = DailyMenuStock::with('product.category')->where('tenant_id', $this->tenantId())->where('store_id', $this->storeId())->whereDate('stock_date', $date)
+        $menuStocks = DailyMenuStock::with(['product.category', 'product.storePrices' => fn ($q) => $q->where('store_id', $this->storeId())])->where('tenant_id', $this->tenantId())->where('store_id', $this->storeId())->whereDate('stock_date', $date)
             ->whereHas('product', fn ($q) => $q->where('product_type', 'menu'))->orderBy('quantity')->get();
         if (! $isToday) {
             // Olahan tanpa baris pada tanggal itu tidak bergerak; saldonya dibawa dari hari terakhir sebelumnya.
-            Product::with('category')->where('tenant_id', $this->tenantId())->where('product_type', 'menu')->where('is_active', true)
+            Product::with(['category', 'storePrices' => fn ($q) => $q->where('store_id', $this->storeId())])->where('tenant_id', $this->tenantId())->where('product_type', 'menu')->where('is_active', true)
                 ->where('created_at', '<=', $endOfDay)->whereNotIn('id', $menuStocks->pluck('product_id'))->get()
                 ->each(fn ($product) => $menuStocks->push((new DailyMenuStock([
                     'tenant_id' => $this->tenantId(), 'store_id' => $this->storeId(), 'product_id' => $product->id, 'stock_date' => $date->toDateString(),
@@ -1592,7 +1739,7 @@ class WarungController extends Controller
         $sheet->fromArray(['SKU', 'Bahan baku', 'Kategori', 'Satuan', 'Stok awal', 'Stok datang', 'Stok terpakai', 'Stok terolah', 'Rusak / tidak layak', 'Sisa stok', 'Batas minimum', 'Status', 'Keterangan'], null, 'A1');
         $row = 2;
         foreach ($ingredientStocks->sortBy(fn ($stock) => Str::lower($stock->product->name))->values() as $stock) {
-            $min = (float) $stock->product->minimum_stock;
+            $min = $stock->product->minimumStockAt($store->id);
             $quantity = (float) $stock->quantity;
             $status = $quantity <= 0 ? 'KOSONG' : ($quantity <= max(1, $min / 2) ? 'Tidak aman' : ($quantity <= $min ? 'Perlu perhatian' : 'Aman'));
             $sheet->setCellValueExplicit('A'.$row, (string) $stock->product->sku, DataType::TYPE_STRING);
@@ -2231,7 +2378,7 @@ class WarungController extends Controller
     public function updatePurchaseStatus(Request $request, Purchase $purchase)
     {
         abort_unless($purchase->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($purchase->store_id);
+        abort_unless($purchase->store_id === $this->storeId(), 404);
         $data = $request->validate(['status' => ['required', Rule::in(['received', 'not_received'])], 'payment_status' => ['required', Rule::in(['paid', 'dp', 'unpaid'])], 'dp_amount' => 'nullable|numeric|min:0']);
         abort_if($data['payment_status'] === 'dp' && ($data['dp_amount'] ?? 0) > $purchase->total, 422, 'DP tidak boleh melebihi total pembelian.');
         DB::transaction(function () use ($purchase, $data) {
@@ -2285,7 +2432,7 @@ class WarungController extends Controller
     public function updateExpense(Request $request, Expense $expense)
     {
         abort_unless($expense->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($expense->store_id);
+        abort_unless($expense->store_id === $this->storeId(), 404);
         $expense->update($this->expenseData($request));
 
         return back()->with('success', 'Pengeluaran berhasil diperbarui.');
@@ -2294,7 +2441,7 @@ class WarungController extends Controller
     public function destroyExpense(Expense $expense)
     {
         abort_unless($expense->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($expense->store_id);
+        abort_unless($expense->store_id === $this->storeId(), 404);
         $expense->delete();
 
         return back()->with('success', 'Pengeluaran dipindahkan ke arsip.');
@@ -2326,7 +2473,7 @@ class WarungController extends Controller
         $logs = InventoryAssetLog::with(['asset', 'user'])->where('tenant_id', $this->tenantId())
             ->unless($this->isConsolidated(), fn ($query) => $query->where('store_id', $this->storeId()))
             ->latest()->take(15)->get();
-        $assetStores = $this->stores();
+        $assetStores = $this->isConsolidated() ? $this->stores() : $this->stores()->where('id', $this->storeId());
         $categories = InventoryAsset::CATEGORIES;
         $filters = $request->only(['q', 'category', 'condition']);
 
@@ -2349,7 +2496,7 @@ class WarungController extends Controller
             'store_id' => 'nullable|integer',
         ]);
         $storeId = (int) ($data['store_id'] ?? $this->storeId());
-        $this->assertStoreAccess($storeId);
+        $this->assertStoreWriteScope($storeId);
         abort_unless(Store::where('tenant_id', $this->tenantId())->where('is_active', true)->whereKey($storeId)->exists(), 422, 'Cabang inventaris tidak aktif.');
         $data['store_id'] = $storeId;
 
@@ -2375,7 +2522,7 @@ class WarungController extends Controller
     public function updateAsset(Request $request, InventoryAsset $asset)
     {
         abort_unless($asset->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($asset->store_id);
+        $this->assertStoreWriteScope($asset->store_id);
         $data = $this->assetData($request);
         $labels = [
             'name' => 'nama', 'code' => 'kode', 'category' => 'kategori', 'unit' => 'satuan', 'quantity_good' => 'jumlah baik',
@@ -2406,7 +2553,7 @@ class WarungController extends Controller
     public function destroyAsset(InventoryAsset $asset)
     {
         abort_unless($asset->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($asset->store_id);
+        $this->assertStoreWriteScope($asset->store_id);
         $asset->delete();
         $this->logAsset($asset, 'archived', 'Diarsipkan.');
 
@@ -2416,7 +2563,7 @@ class WarungController extends Controller
     public function restoreAsset(int $asset)
     {
         $asset = InventoryAsset::onlyTrashed()->where('tenant_id', $this->tenantId())->findOrFail($asset);
-        $this->assertStoreAccess($asset->store_id);
+        $this->assertStoreWriteScope($asset->store_id);
         $asset->restore();
         $this->logAsset($asset, 'restored', 'Dipulihkan dari arsip.');
 
@@ -2876,13 +3023,15 @@ class WarungController extends Controller
     public function settings()
     {
         $canManageSystem = auth()->user()->canManageSystem();
+        $consolidated = $this->isConsolidated();
         $settingPermissions = collect(array_keys(Role::SETTINGS_PERMISSIONS))
             ->mapWithKeys(fn ($permission) => [$permission => auth()->user()->canManageSetting($permission)]);
         $users = $canManageSystem
-            ? User::withTrashed()->where('tenant_id', $this->tenantId())->where('role', '!=', User::DEVELOPER)->orderBy('name')->get()
+            ? User::withTrashed()->where('tenant_id', $this->tenantId())->where('role', '!=', User::DEVELOPER)
+                ->unless($consolidated, fn ($query) => $query->where('store_id', $this->storeId()))->orderBy('name')->get()
             : collect();
         $roles = $canManageSystem ? $this->roles() : collect();
-        $userCountPerRole = $canManageSystem
+        $userCountPerRole = $canManageSystem && $consolidated
             ? User::where('tenant_id', $this->tenantId())->where('role', '!=', User::DEVELOPER)->selectRaw('role, count(*) as total')->groupBy('role')->pluck('total', 'role')
             : collect();
         // Developer/Superadmin dapat membuat akun, tetapi tidak dapat menugaskan role sistem.
@@ -2892,14 +3041,14 @@ class WarungController extends Controller
         $settingsStore = $this->activeStoreRecord();
         $devices = $settingPermissions['devices']
             ? ConnectedDevice::where('tenant_id', $this->tenantId())->with('store')
-                ->where(fn ($query) => $query->whereNull('store_id')->orWhere('store_id', $settingsStore->id))->get()
+                ->unless($consolidated, fn ($query) => $query->where('store_id', $settingsStore->id))->get()
             : collect();
         $cards = $settingPermissions['member_cards']
             ? MemberCard::where('tenant_id', $this->tenantId())->where('status', 'available')->latest()->take(20)->get()
             : collect();
         $stores = ($settingPermissions['branches'] || $settingPermissions['devices'] || $canManageSystem)
             ? Store::where('tenant_id', $this->tenantId())
-                ->unless(auth()->user()->canAccessAllStores(), fn ($query) => $query->whereKey($this->storeId()))
+                ->unless($consolidated, fn ($query) => $query->whereKey($this->storeId()))
                 ->orderBy('name')->get()
             : collect();
 
@@ -2936,6 +3085,7 @@ class WarungController extends Controller
     public function storeRole(Request $request)
     {
         abort_unless(auth()->user()->canManageSystem(), 403);
+        $this->requireConsolidated();
         $key = $request->validate([
             'key' => ['required', 'string', 'max:30', 'regex:/^[a-z][a-z0-9_]*$/', Rule::unique('roles')->where('tenant_id', $this->tenantId())->whereNull('deleted_at')],
         ], ['key.unique' => 'Kode role sudah dipakai role aktif.'])['key'];
@@ -2959,6 +3109,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSystem(), 403);
         abort_unless($role->tenant_id === $this->tenantId(), 404);
+        $this->requireConsolidated();
         abort_if($role->is_system, 422, 'Hak akses role sistem tidak dapat diubah.');
         $role->update($this->roleData($request, $role));
         auth()->user()->forgetRoleDefinition();
@@ -2970,6 +3121,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSystem(), 403);
         abort_unless($role->tenant_id === $this->tenantId(), 404);
+        $this->requireConsolidated();
         abort_if($role->is_system, 422, 'Role sistem tidak dapat dihapus.');
         abort_if($role->users()->exists(), 422, 'Role masih dipakai akun aktif. Pindahkan akunnya terlebih dahulu.');
         $role->delete();
@@ -3048,6 +3200,7 @@ class WarungController extends Controller
     public function storeBranch(Request $request)
     {
         abort_unless(auth()->user()->canManageSetting('branches'), 403);
+        $this->requireConsolidated();
         $data = $request->validate(['name' => 'required|string|max:120', 'code' => ['required', 'string', 'max:20', Rule::unique('stores')->where('tenant_id', $this->tenantId())], 'address' => 'nullable|string|max:255', 'phone' => 'nullable|string|max:30']);
         $source = $this->activeStoreRecord();
         Store::create($data + [
@@ -3076,7 +3229,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSetting('branches'), 403);
         abort_unless($store->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($store->id);
+        $this->assertStoreWriteScope($store->id);
         $data = $request->validate([
             'name' => 'required|string|max:120',
             'code' => ['required', 'string', 'max:20', Rule::unique('stores')->where('tenant_id', $this->tenantId())->ignore($store->id)],
@@ -3092,7 +3245,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSetting('branches'), 403);
         abort_unless($store->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($store->id);
+        $this->assertStoreWriteScope($store->id);
         $isActive = (bool) $request->validate(['is_active' => 'required|boolean'])['is_active'];
         if (! $isActive) {
             abort_if(User::where('tenant_id', $this->tenantId())->where('store_id', $store->id)->where('is_active', true)->exists(), 422, 'Cabang masih memiliki pengguna aktif. Pindahkan atau nonaktifkan akun terlebih dahulu.');
@@ -3106,19 +3259,18 @@ class WarungController extends Controller
     public function storeDevice(Request $request)
     {
         abort_unless(auth()->user()->canManageSetting('devices'), 403);
-        $data = $this->deviceData($request);
+        $data = $this->deviceData($request, $this->storeId());
         if (! empty($data['store_id'])) {
             abort_unless(Store::where('tenant_id', $this->tenantId())->where('is_active', true)->whereKey($data['store_id'])->exists(), 422, 'Cabang yang dipilih tidak aktif.');
-            $this->assertStoreAccess((int) $data['store_id']);
         }
-        $this->assertStoreAccess(isset($data['store_id']) ? (int) $data['store_id'] : null);
+        $this->assertStoreWriteScope($data['store_id']);
         ConnectedDevice::create($data + ['tenant_id' => $this->tenantId(), 'status' => 'active']);
 
         return back()->with('success', 'Perangkat berhasil ditambahkan.');
     }
 
     /** Printer Epson ePOS menyimpan alamat IP dan opsi cetak; perangkat lain cukup nama & koneksi. */
-    private function deviceData(Request $request): array
+    private function deviceData(Request $request, ?int $defaultStoreId): array
     {
         $data = $request->validate([
             'name' => 'required|string|max:120',
@@ -3135,8 +3287,12 @@ class WarungController extends Controller
         ], [], ['epos_host' => 'alamat IP printer']);
         $epson = ($data['driver'] ?? 'generic') === ConnectedDevice::DRIVER_EPSON_EPOS && $data['type'] === 'receipt_printer';
         $rawbt = ($data['driver'] ?? 'generic') === ConnectedDevice::DRIVER_RAWBT && $data['type'] === 'receipt_printer';
+        $storeId = array_key_exists('store_id', $data) ? $data['store_id'] : $defaultStoreId;
+        if ($storeId === null && ! $this->isConsolidated()) {
+            $storeId = $this->storeId();
+        }
         $device = [
-            'name' => $data['name'], 'type' => $data['type'], 'store_id' => $data['store_id'] ?? null,
+            'name' => $data['name'], 'type' => $data['type'], 'store_id' => $storeId === null ? null : (int) $storeId,
             'driver' => $epson ? ConnectedDevice::DRIVER_EPSON_EPOS : ($rawbt ? ConnectedDevice::DRIVER_RAWBT : 'generic'),
             'connection' => $epson ? $data['epos_host'] : ($rawbt ? 'RawBT Android / Bluetooth' : ($data['connection'] ?? null)),
             'settings' => null,
@@ -3166,12 +3322,12 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSetting('devices'), 403);
         abort_unless($device->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($device->store_id);
-        $data = $this->deviceData($request);
+        $this->assertStoreWriteScope($device->store_id);
+        $data = $this->deviceData($request, $device->store_id);
         if (! empty($data['store_id'])) {
             abort_unless(Store::where('tenant_id', $this->tenantId())->where('is_active', true)->whereKey($data['store_id'])->exists(), 422, 'Cabang yang dipilih tidak aktif.');
         }
-        $this->assertStoreAccess(isset($data['store_id']) ? (int) $data['store_id'] : null);
+        $this->assertStoreWriteScope($data['store_id']);
         $device->update($data);
 
         return back()->with('success', 'Perangkat '.$device->name.' berhasil diperbarui.');
@@ -3181,7 +3337,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSetting('devices'), 403);
         abort_unless($device->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($device->store_id);
+        $this->assertStoreWriteScope($device->store_id);
         $device->delete();
 
         return back()->with('success', 'Perangkat dilepas.');
@@ -3191,7 +3347,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSetting('devices'), 403);
         abort_unless($device->tenant_id === $this->tenantId(), 404);
-        $this->assertStoreAccess($device->store_id);
+        $this->assertStoreWriteScope($device->store_id);
         abort_unless(filled($device->connection), 422, 'Alamat/koneksi perangkat belum diisi.');
         $device->update(['last_tested_at' => now(), 'status' => 'active']);
         if (request()->expectsJson()) {
@@ -3208,6 +3364,7 @@ class WarungController extends Controller
         $assignable = Role::where('tenant_id', $this->tenantId())->where('is_system', false)->pluck('key')->all();
         $data = $request->validate(['name' => 'required|string|max:120', 'email' => 'required|email|unique:users,email', 'role' => ['required', Rule::in($assignable)], 'store_id' => 'required|integer', 'password' => 'required|string|min:8', 'authorization_pin' => 'nullable|digits_between:4,8']);
         abort_unless(Store::where('tenant_id', $this->tenantId())->where('is_active', true)->whereKey($data['store_id'])->exists(), 422, 'Cabang yang dipilih tidak aktif.');
+        $this->assertStoreWriteScope((int) $data['store_id']);
         if (! empty($data['authorization_pin'])) {
             $data['authorization_pin'] = Hash::make($data['authorization_pin']);
         }
@@ -3220,6 +3377,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSystem() && $user->tenant_id === $this->tenantId(), 403);
         abort_if($user->role === User::DEVELOPER && ! auth()->user()->isDeveloper(), 403);
+        $this->assertStoreWriteScope($user->store_id);
         $assignable = Role::where('tenant_id', $this->tenantId())->where('is_system', false)->pluck('key')->all();
         if ($user->role === User::DEVELOPER && auth()->user()->isDeveloper()) {
             $assignable[] = User::DEVELOPER;
@@ -3233,6 +3391,7 @@ class WarungController extends Controller
             'authorization_pin' => 'nullable|digits_between:4,8',
         ]);
         abort_unless(Store::where('tenant_id', $this->tenantId())->where('is_active', true)->whereKey($data['store_id'])->exists(), 422, 'Cabang yang dipilih tidak aktif.');
+        $this->assertStoreWriteScope((int) $data['store_id']);
         if (blank($data['password'] ?? null)) {
             unset($data['password']);
         }
@@ -3251,6 +3410,7 @@ class WarungController extends Controller
         $user = User::withTrashed()->where('tenant_id', $this->tenantId())->findOrFail($user);
         abort_unless(auth()->user()->canManageSystem() && $user->id !== auth()->id(), 403);
         abort_if($user->role === User::DEVELOPER && ! auth()->user()->isDeveloper(), 403);
+        $this->assertStoreWriteScope($user->store_id);
         $isActive = (bool) $request->validate(['is_active' => 'required|boolean'])['is_active'];
         if ($isActive) {
             abort_if(! $user->canAccessAllStores() && ! Store::where('tenant_id', $this->tenantId())->where('is_active', true)->whereKey($user->store_id)->exists(),
@@ -3269,6 +3429,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSystem() && $user->tenant_id === $this->tenantId() && $user->id !== auth()->id(), 403);
         abort_if($user->role === User::DEVELOPER && ! auth()->user()->isDeveloper(), 403);
+        $this->assertStoreWriteScope($user->store_id);
         $user->update(['is_active' => false]);
         $user->delete();
 
@@ -3279,6 +3440,7 @@ class WarungController extends Controller
     {
         abort_unless(auth()->user()->canManageSystem() && $user->tenant_id === $this->tenantId(), 403);
         abort_if($user->role === User::DEVELOPER && ! auth()->user()->isDeveloper(), 403);
+        $this->assertStoreWriteScope($user->store_id);
         abort_unless($user->isSupervisor(), 422, 'PIN otorisasi hanya untuk Manager/SPV.');
         $pin = $request->validate(['authorization_pin' => 'required|digits_between:4,8'])['authorization_pin'];
         $user->update(['authorization_pin' => Hash::make($pin)]);

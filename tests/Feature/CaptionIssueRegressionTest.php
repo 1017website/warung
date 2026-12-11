@@ -114,9 +114,9 @@ class CaptionIssueRegressionTest extends TestCase
         ]);
     }
 
-    public function test_repeated_product_delete_is_idempotent(): void
+    public function test_repeated_store_product_archive_is_idempotent(): void
     {
-        ['tenant' => $tenant] = $this->fixture();
+        ['tenant' => $tenant, 'store' => $store] = $this->fixture();
         $product = Product::create([
             'tenant_id' => $tenant->id,
             'name' => 'Produk Acak',
@@ -129,8 +129,10 @@ class CaptionIssueRegressionTest extends TestCase
 
         $this->delete('/produk/'.$product->id)->assertRedirect();
         $this->delete('/produk/'.$product->id)->assertRedirect();
-        $this->assertSoftDeleted($product);
-        $this->assertFalse(Product::withTrashed()->findOrFail($product->id)->is_active);
+        $this->assertDatabaseCount('product_store_archives', 1);
+        $this->assertDatabaseHas('product_store_archives', ['product_id' => $product->id, 'store_id' => $store->id]);
+        $this->assertNotSoftDeleted($product);
+        $this->assertTrue($product->fresh()->is_active);
     }
 
     public function test_web_business_error_returns_to_cashier_with_message_instead_of_raw_422_page(): void

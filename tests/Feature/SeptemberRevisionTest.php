@@ -65,17 +65,24 @@ class SeptemberRevisionTest extends TestCase
         ['storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'cashierB' => $cashierB, 'menu' => $menu] = $this->setupWarung();
         $this->actingAs($admin)->withSession(['store_id' => $storeB->id, 'view_scope' => 'store'])->put(route('products.update', $menu), [
             'price_store_id' => $storeB->id,
-            'name' => $menu->name, 'sku' => $menu->sku, 'unit' => $menu->unit,
-            'purchase_price' => 2000, 'minimum_stock' => 2, 'selling_price' => 7000, 'online_selling_price' => '',
+            'name' => 'Nama dari form lama', 'sku' => $menu->sku, 'unit' => $menu->unit,
+            'purchase_price' => 2750, 'minimum_stock' => 8, 'selling_price' => 7000, 'online_selling_price' => '',
         ])->assertRedirect()->assertSessionHasNoErrors();
 
-        $this->assertSame(6000.0, $menu->fresh()->priceAt(null));
+        $menu->refresh();
+        $this->assertSame('Es Teh', $menu->name);
+        $this->assertSame(6000.0, $menu->priceAt(null));
+        $this->assertSame(2000.0, $menu->purchasePriceAt($storeA->id));
+        $this->assertSame(2750.0, $menu->purchasePriceAt($storeB->id));
+        $this->assertSame(2, $menu->minimumStockAt($storeA->id));
+        $this->assertSame(8, $menu->minimumStockAt($storeB->id));
 
         $this->checkout($admin, $storeA, [['id' => $menu->id, 'qty' => 1]])->assertOk();
         $this->checkout($cashierB, $storeB, [['id' => $menu->id, 'qty' => 1]])->assertOk();
 
         $this->assertEquals(6000, Transaction::where('store_id', $storeA->id)->value('total'));
         $this->assertEquals(7000, Transaction::where('store_id', $storeB->id)->value('total'));
+        $this->assertEquals(2750, Transaction::where('store_id', $storeB->id)->firstOrFail()->items()->value('cost'));
         // Tanpa harga online khusus, pesanan online di Warung B ikut harga Warung B.
         $this->assertSame(7000.0, $menu->fresh()->priceAt($storeB->id, true));
         $this->actingAs($cashierB)->get('/kasir')->assertOk()->assertSee('Rp 7.000', false);
@@ -88,6 +95,49 @@ class SeptemberRevisionTest extends TestCase
 
         $this->actingAs($cashierB)->get('/kasir')->assertOk()->assertViewHas('posProducts', fn ($products) => $products->isEmpty());
         $this->checkout($cashierB, $storeB, [['id' => $menu->id, 'qty' => 1]])->assertStatus(422)->assertJsonFragment(['message' => 'Menu Es Teh tidak dijual di cabang ini.']);
+    }
+
+    public function test_product_archive_and_restore_follow_the_selected_store(): void
+    {
+        ['storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'cashierB' => $cashierB, 'menu' => $menu] = $this->setupWarung();
+        $branchA = ['store_id' => $storeA->id, 'view_scope' => 'store'];
+        $branchB = ['store_id' => $storeB->id, 'view_scope' => 'store'];
+        $scopeA = ['archive_store_id' => (string) $storeA->id];
+        $scopeB = ['archive_store_id' => (string) $storeB->id];
+        $archiveUrl = route('products.destroy', $menu);
+        $restoreUrl = route('products.restore', $menu);
+        $menu->storePrices()->create([
+            'tenant_id' => $menu->tenant_id, 'store_id' => $storeA->id, 'selling_price' => 7500,
+        ]);
+
+        $this->actingAs($admin)->withSession($branchA)->get('/produk')
+            ->assertOk()->assertSee('Arsipkan produk ini di Warung A?');
+        $this->withSession($branchB)->delete($archiveUrl, $scopeA)->assertSessionHasErrors('archive_store_id');
+        $this->assertDatabaseCount('product_store_archives', 0);
+
+        $this->withSession($branchA)->delete($archiveUrl, $scopeA)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertNotSoftDeleted($menu);
+        $this->get('/produk')->assertOk()
+            ->assertViewHas('products', fn ($products) => $products->isEmpty())
+            ->assertSee('Arsip yang dapat dipulihkan')
+            ->assertSee($restoreUrl);
+        $this->get('/kasir')->assertOk()->assertViewHas('posProducts', fn ($products) => $products->isEmpty());
+        $this->checkout($admin, $storeA, [['id' => $menu->id, 'qty' => 1]])->assertStatus(422)
+            ->assertJsonPath('message', 'Menu Es Teh diarsipkan di warung ini.');
+
+        $this->withSession($branchB)->get('/produk')->assertOk()
+            ->assertViewHas('products', fn ($products) => $products->total() === 1)
+            ->assertDontSee($restoreUrl);
+        $this->checkout($cashierB, $storeB, [['id' => $menu->id, 'qty' => 1]])->assertOk();
+
+        $this->actingAs($admin)->withSession($branchB)->delete($archiveUrl, $scopeB)->assertSessionHasNoErrors();
+        $this->post($restoreUrl, $scopeA)->assertSessionHasErrors('archive_store_id');
+        $this->withSession($branchA)->post($restoreUrl, $scopeA)->assertRedirect()->assertSessionHasNoErrors();
+        $this->assertDatabaseMissing('product_store_archives', ['product_id' => $menu->id, 'store_id' => $storeA->id]);
+        $this->assertDatabaseHas('product_store_archives', ['product_id' => $menu->id, 'store_id' => $storeB->id]);
+        $this->checkout($admin, $storeA, [['id' => $menu->id, 'qty' => 1]])->assertOk();
+        $this->assertDatabaseHas('transactions', ['store_id' => $storeA->id, 'total' => 7500]);
+        $this->checkout($cashierB, $storeB, [['id' => $menu->id, 'qty' => 1]])->assertStatus(422);
     }
 
     // Poin 5 · SKU & harga: satu SKU dengan banyak harga.
@@ -189,6 +239,79 @@ class SeptemberRevisionTest extends TestCase
         $this->assertSame(8500.0, $menu->fresh()->priceAt($storeB->id));
     }
 
+    public function test_workbook_import_from_one_store_does_not_change_shared_or_other_store_prices(): void
+    {
+        ['storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'menu' => $menu] = $this->setupWarung();
+        $menu->prices()->create(['tenant_id' => $menu->tenant_id, 'label' => 'Jumbo', 'price' => 9000]);
+
+        $book = new Spreadsheet;
+        $book->getActiveSheet()->setTitle('Produk')->fromArray([
+            ['SKU', 'Nama', 'Jenis', 'Kategori', 'Harga Normal', 'Harga Online', 'Harga Beli', 'Stok Minimum'],
+            [$menu->sku, 'Nama lain', 'menu', 'Kategori dari file', 7000, 8000, 2500, 6],
+            ['BARU', 'Menu dari file', 'menu', null, 5000],
+        ]);
+        $book->createSheet()->setTitle('Harga Warung')->fromArray([
+            ['SKU', 'Kode Warung', 'Harga Normal', 'Harga Online'],
+            [$menu->sku, $storeB->code, 10000, 11000],
+        ]);
+        $book->createSheet()->setTitle('Pilihan Harga')->fromArray([
+            ['SKU', 'Kode Warung', 'Nama Harga', 'Harga'],
+            [$menu->sku, null, 'Jumbo', 15000],
+            [$menu->sku, $storeB->code, 'Promo B', 12000],
+            [$menu->sku, $storeA->code, 'Promo A', 11000],
+        ]);
+        $path = tempnam(sys_get_temp_dir(), 'warung-prices');
+        try {
+            (new Xlsx($book))->save($path);
+            $this->actingAs($admin)->withSession(['store_id' => $storeA->id, 'view_scope' => 'store'])
+                ->post('/produk/import', [
+                    'file' => new UploadedFile($path, 'produk.xlsx', null, null, true),
+                    'stock_scope' => (string) $storeA->id,
+                ])->assertSessionHasNoErrors();
+        } finally {
+            unlink($path);
+        }
+
+        $menu->refresh();
+        $this->assertSame('Es Teh', $menu->name);
+        $this->assertDatabaseMissing('products', ['sku' => 'BARU']);
+        $this->assertDatabaseMissing('categories', ['name' => 'Kategori dari file']);
+        $this->assertSame(7000.0, $menu->priceAt($storeA->id));
+        $this->assertSame(8000.0, $menu->priceAt($storeA->id, true));
+        $this->assertSame(2500.0, $menu->purchasePriceAt($storeA->id));
+        $this->assertSame(6, $menu->minimumStockAt($storeA->id));
+        $this->assertSame(6000.0, $menu->priceAt($storeB->id));
+        $this->assertDatabaseHas('product_prices', ['product_id' => $menu->id, 'label' => 'Jumbo', 'price' => 9000, 'store_id' => null]);
+        $this->assertDatabaseHas('product_prices', ['product_id' => $menu->id, 'label' => 'Promo A', 'store_id' => $storeA->id]);
+        $this->assertDatabaseMissing('product_prices', ['product_id' => $menu->id, 'label' => 'Promo B']);
+    }
+
+    public function test_outlet_workbook_import_updates_the_selected_store_only(): void
+    {
+        ['storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'menu' => $menu] = $this->setupWarung();
+        $book = new Spreadsheet;
+        $book->getActiveSheet()->setTitle('MATANG')->fromArray([
+            ['SKU', 'NAMA MENU', 'SATUAN', 'KATEGORI', 'NOMINAL OFLINE', 'NOMINAL ONLINE', 'MIN STOK', 'STOK'],
+            [$menu->sku, 'Es Teh', 'gelas', 'Nama kategori baru', 7100, 8200, 7, 12],
+        ]);
+        $path = tempnam(sys_get_temp_dir(), 'warung-outlet');
+        try {
+            (new Xlsx($book))->save($path);
+            $this->actingAs($admin)->withSession(['store_id' => $storeA->id, 'view_scope' => 'store'])
+                ->post('/produk/import', ['file' => new UploadedFile($path, 'outlet.xlsx', null, null, true)])
+                ->assertSessionHasNoErrors();
+        } finally {
+            unlink($path);
+        }
+
+        $this->assertSame(7100.0, $menu->fresh()->priceAt($storeA->id));
+        $this->assertSame(7, $menu->fresh()->minimumStockAt($storeA->id));
+        $this->assertSame(6000.0, $menu->fresh()->priceAt($storeB->id));
+        $this->assertDatabaseMissing('categories', ['name' => 'Nama Kategori Baru']);
+        $this->assertDatabaseHas('daily_menu_stocks', ['product_id' => $menu->id, 'store_id' => $storeA->id, 'quantity' => 12]);
+        $this->assertDatabaseHas('daily_menu_stocks', ['product_id' => $menu->id, 'store_id' => $storeB->id, 'quantity' => 10]);
+    }
+
     // Poin 2 · Export: SKU/barcode tidak rusak dan pilihan harga ikut tersimpan.
     public function test_product_export_keeps_text_codes_and_round_trips_prices(): void
     {
@@ -197,7 +320,7 @@ class SeptemberRevisionTest extends TestCase
         ProductStorePrice::create(['tenant_id' => $menu->tenant_id, 'product_id' => $menu->id, 'store_id' => $storeB->id, 'selling_price' => 7000]);
         ProductPrice::create(['tenant_id' => $menu->tenant_id, 'product_id' => $menu->id, 'label' => 'Jumbo', 'price' => 9000]);
 
-        $response = $this->actingAs($admin)->get('/produk/export');
+        $response = $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->get('/produk/export');
         $response->assertOk()->assertHeader('content-length');
         $path = storage_path('app/testing/produk-export.xlsx');
         File::ensureDirectoryExists(dirname($path));
@@ -216,7 +339,7 @@ class SeptemberRevisionTest extends TestCase
         ProductStorePrice::query()->delete();
         ProductPrice::query()->delete();
         $menu->update(['selling_price' => 1, 'icon' => null]);
-        $this->actingAs($admin)->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true)])->assertRedirect()->assertSessionHasNoErrors();
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true)])->assertRedirect()->assertSessionHasNoErrors();
 
         $menu->refresh();
         $this->assertEquals(6000, $menu->selling_price);
@@ -241,7 +364,7 @@ class SeptemberRevisionTest extends TestCase
         File::ensureDirectoryExists(dirname($path));
         (new Xlsx($spreadsheet))->save($path);
 
-        $this->actingAs($admin)->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true)])->assertRedirect();
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => new UploadedFile($path, 'produk.xlsx', null, null, true)])->assertRedirect();
 
         $menu->refresh();
         $this->assertEquals(15000, $menu->selling_price);
@@ -251,7 +374,7 @@ class SeptemberRevisionTest extends TestCase
         // CSV dari Excel berbahasa Indonesia memakai titik sebagai pemisah ribuan.
         $csv = storage_path('app/testing/produk.csv');
         File::put($csv, "SKU,Nama,Harga Normal\n000777,Kopi,\"12.500\"\n");
-        $this->actingAs($admin)->post('/produk/import', ['file' => new UploadedFile($csv, 'produk.csv', 'text/csv', null, true)])->assertRedirect()->assertSessionHasNoErrors();
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->post('/produk/import', ['file' => new UploadedFile($csv, 'produk.csv', 'text/csv', null, true)])->assertRedirect()->assertSessionHasNoErrors();
         $this->assertDatabaseHas('products', ['sku' => '000777', 'name' => 'Kopi', 'selling_price' => 12500]);
     }
 
@@ -280,7 +403,7 @@ class SeptemberRevisionTest extends TestCase
         $this->assertSame('bi-cup-straw', $menu->displayIcon());
 
         $payload = ['name' => 'Es Teh', 'sku' => 'ET-1', 'unit' => 'gelas', 'purchase_price' => 2000, 'selling_price' => 6000, 'minimum_stock' => 2, 'category_id' => $category->id];
-        $this->actingAs($admin)->put("/produk/{$menu->id}", $payload + ['icon' => '🧋'])->assertSessionHasNoErrors();
+        $this->actingAs($admin)->withSession(['view_scope' => 'consolidated'])->put("/produk/{$menu->id}", $payload + ['icon' => '🧋'])->assertSessionHasNoErrors();
         $this->assertSame('🧋', $menu->fresh()->displayIcon());
         $this->actingAs($admin)->put("/produk/{$menu->id}", $payload + ['icon' => 'bi-bukan-ikon'])->assertSessionHasErrors('icon');
         $this->actingAs($admin)->put("/produk/{$menu->id}", $payload + ['icon' => '<script>'])->assertSessionHasErrors('icon');
