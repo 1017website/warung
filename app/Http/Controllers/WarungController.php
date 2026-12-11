@@ -93,6 +93,7 @@ class WarungController extends Controller
     {
         foreach ($storeIds ?? [$this->storeId()] as $storeId) {
             Product::where('tenant_id', $this->tenantId())->where('product_type', 'menu')
+                ->withoutStoreArchive($storeId)
                 ->whereDoesntHave('dailyStocks', fn ($query) => $query->where('store_id', $storeId)->whereDate('stock_date', today()))
                 ->pluck('id')->each(fn ($productId) => $this->menuStockForDate($productId, null, $storeId));
         }
@@ -1038,7 +1039,10 @@ class WarungController extends Controller
         $priceStoreId = $consolidated ? null : $this->storeId();
         $this->prepareDailyMenuStocks($consolidated ? $priceStores->pluck('id')->all() : null);
         $filters = $request->validate(['q' => 'nullable|string|max:80', 'type' => ['nullable', Rule::in(['menu', 'ingredient'])], 'category' => 'nullable|integer']);
-        // Pencarian di server: katalog outlet berisi ratusan produk sehingga tidak cukup mencari di halaman aktif.
+        $search = $filters['q'] ?? null;
+        $matchProduct = fn ($query, $q) => $query->where(fn ($inner) => $inner
+            ->where('name', 'like', "%{$q}%")->orWhere('sku', 'like', "%{$q}%")
+            ->orWhere('ingredient_sku', 'like', "%{$q}%")->orWhere('barcode', 'like', "%{$q}%"));
         $products = Product::with(['category', 'storePrices', 'prices'])
             // Mode consolidated menampilkan rincian stok setiap warung, bukan hanya cabang aktif.
             ->when($consolidated, fn ($query) => $query->with([
@@ -1049,15 +1053,16 @@ class WarungController extends Controller
             ->withSum(['dailyStocks as daily_stock' => fn ($q) => $q->where('store_id', $this->storeId())->whereDate('stock_date', today())], 'quantity')
             ->where('tenant_id', $this->tenantId())
             ->when($priceStoreId !== null, fn ($query) => $query->withoutStoreArchive($priceStoreId))
-            ->when($filters['q'] ?? null, fn ($query, $q) => $query->where(fn ($inner) => $inner->where('name', 'like', "%{$q}%")->orWhere('sku', 'like', "%{$q}%")->orWhere('ingredient_sku', 'like', "%{$q}%")->orWhere('barcode', 'like', "%{$q}%")))
+            ->when($search, $matchProduct)
             ->when($filters['type'] ?? null, fn ($query, $type) => $query->where('product_type', $type))
             ->when($filters['category'] ?? null, fn ($query, $category) => $query->where('category_id', $category))
             ->latest()->orderBy('name')->paginate(20)->withQueryString();
         $categories = Category::where('tenant_id', $this->tenantId())->orderBy('name')->get();
-        $archivedProducts = Product::onlyTrashed()->with('category')
-            ->where('tenant_id', $this->tenantId())->latest('deleted_at')->take(20)->get();
+        $archivedProducts = Product::onlyTrashed()->where('tenant_id', $this->tenantId())
+            ->when($search, $matchProduct)->latest('deleted_at')->take(20)->get();
         $storeArchivedProducts = $priceStoreId === null ? collect() : ProductStoreArchive::with(['product' => fn ($query) => $query->withTrashed()])
-            ->where('store_id', $priceStoreId)->whereRelation('product', 'tenant_id', $this->tenantId())
+            ->where('store_id', $priceStoreId)
+            ->whereHas('product', fn ($query) => $query->where('tenant_id', $this->tenantId())->when($search, $matchProduct))
             ->latest()->get();
         $archivedCategories = Category::onlyTrashed()->where('tenant_id', $this->tenantId())
             ->latest('deleted_at')->take(20)->get();
@@ -1286,23 +1291,41 @@ class WarungController extends Controller
 
         $restored = DB::transaction(function () use ($product, $storeId) {
             $product = Product::withTrashed()->where('tenant_id', $this->tenantId())->lockForUpdate()->findOrFail($product);
-            if ($storeId !== null) {
-                abort_if($product->trashed(), 422, 'Produk berada di arsip semua warung.');
-
-                return $product->storeArchives()->where('store_id', $storeId)->delete() > 0;
+            $wasArchivedEverywhere = $product->trashed();
+            if ($wasArchivedEverywhere) {
+                if ($storeId !== null) {
+                    $this->preserveProductArchiveInOtherStores($product, $storeId);
+                }
+                $product->is_active = true;
+                $product->restore();
             }
 
-            if (! $product->trashed()) {
-                return false;
+            if ($storeId === null) {
+                return $wasArchivedEverywhere;
             }
 
-            $product->restore();
-            $product->update(['is_active' => true]);
+            $deleted = $product->storeArchives()->where('store_id', $storeId)->delete();
 
-            return true;
+            return $wasArchivedEverywhere || $deleted > 0;
         });
 
-        return back()->with('success', $restored ? 'Produk berhasil dipulihkan.' : 'Produk sudah berada di daftar aktif.');
+        $scope = $storeId === null ? '' : ' di '.$this->activeStoreRecord()->name;
+
+        return back()->with('success', $restored ? 'Produk berhasil dipulihkan'.$scope.'.' : 'Produk sudah berada di daftar aktif.');
+    }
+
+    private function preserveProductArchiveInOtherStores(Product $product, int $storeId): void
+    {
+        // Termasuk cabang nonaktif, agar pengaktifan cabang tidak sekaligus memulihkan produk.
+        $archives = Store::where('tenant_id', $product->tenant_id)->whereKeyNot($storeId)->pluck('id')
+            ->map(fn ($otherStoreId) => [
+                'product_id' => $product->id,
+                'store_id' => $otherStoreId,
+                'created_at' => $product->deleted_at,
+                'updated_at' => $product->deleted_at,
+            ])->all();
+
+        DB::table('product_store_archives')->upsert($archives, ['product_id', 'store_id'], ['store_id']);
     }
 
     private function categoryData(Request $request, ?Category $category = null): array
@@ -1660,7 +1683,8 @@ class WarungController extends Controller
         $isToday = $date->isToday();
         $endOfDay = $date->copy()->endOfDay();
         if ($isToday) {
-            Product::where('tenant_id', $this->tenantId())->where('is_active', true)->each(function ($product) {
+            Product::where('tenant_id', $this->tenantId())->where('is_active', true)
+                ->withoutStoreArchive($this->storeId())->each(function ($product) {
                 $product->product_type === 'menu'
                     ? $this->menuStockForDate($product->id)
                     : ProductStock::firstOrCreate(['tenant_id' => $this->tenantId(), 'store_id' => $this->storeId(), 'product_id' => $product->id], ['quantity' => 0]);

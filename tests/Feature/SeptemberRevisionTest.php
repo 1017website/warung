@@ -140,6 +140,42 @@ class SeptemberRevisionTest extends TestCase
         $this->checkout($cashierB, $storeB, [['id' => $menu->id, 'qty' => 1]])->assertStatus(422);
     }
 
+    public function test_old_global_archive_can_be_restored_for_one_store_at_a_time(): void
+    {
+        ['tenant' => $tenant, 'storeA' => $storeA, 'storeB' => $storeB, 'admin' => $admin, 'cashierB' => $cashierB, 'menu' => $menu] = $this->setupWarung();
+        $inactiveStore = Store::create(['tenant_id' => $tenant->id, 'name' => 'Warung C', 'code' => 'WC', 'is_active' => false]);
+        $otherTenant = Tenant::create(['name' => 'Usaha lain', 'slug' => 'usaha-lain']);
+        $otherStore = Store::create(['tenant_id' => $otherTenant->id, 'name' => 'Warung lain', 'code' => 'WL', 'is_active' => true]);
+        $menu->storeArchives()->create(['store_id' => $storeA->id]);
+        $menu->update(['is_active' => false]);
+        $menu->delete();
+        $archivedAt = $menu->deleted_at->toDateTimeString();
+        $restoreUrl = route('products.restore', $menu);
+
+        $this->actingAs($admin)->withSession(['store_id' => $storeA->id, 'view_scope' => 'store']);
+        $this->get('/produk?q=ET-1')->assertOk()
+            ->assertViewHas('products', fn ($products) => $products->isEmpty())
+            ->assertSee('Pulihkan di Warung A');
+        $this->post($restoreUrl, ['archive_store_id' => $storeA->id])->assertSessionHasNoErrors();
+        $this->post($restoreUrl, ['archive_store_id' => $storeA->id])->assertSessionHasNoErrors();
+
+        $this->assertDatabaseHas('products', ['id' => $menu->id, 'deleted_at' => null, 'is_active' => true]);
+        $this->assertDatabaseMissing('product_store_archives', ['product_id' => $menu->id, 'store_id' => $storeA->id]);
+        $this->assertDatabaseHas('product_store_archives', ['product_id' => $menu->id, 'store_id' => $storeB->id, 'created_at' => $archivedAt]);
+        $this->assertDatabaseHas('product_store_archives', ['product_id' => $menu->id, 'store_id' => $inactiveStore->id]);
+        $this->assertDatabaseMissing('product_store_archives', ['product_id' => $menu->id, 'store_id' => $otherStore->id]);
+        $this->checkout($admin, $storeA, [['id' => $menu->id, 'qty' => 1]])->assertOk();
+        $this->actingAs($cashierB)->get('/kasir')->assertOk()->assertViewHas('posProducts', fn ($products) => $products->isEmpty());
+        $this->checkout($cashierB, $storeB, [['id' => $menu->id, 'qty' => 1]])->assertStatus(422);
+
+        $this->actingAs($admin)->withSession(['store_id' => $storeB->id, 'view_scope' => 'store']);
+        $this->get('/produk')->assertOk()->assertSee($restoreUrl)
+            ->assertViewHas('products', fn ($products) => $products->isEmpty());
+        $this->post($restoreUrl, ['archive_store_id' => $storeB->id])->assertSessionHasNoErrors();
+        $this->checkout($cashierB, $storeB, [['id' => $menu->id, 'qty' => 1]])->assertOk();
+        $this->assertDatabaseCount('product_store_archives', 1);
+    }
+
     // Poin 5 · SKU & harga: satu SKU dengan banyak harga.
     public function test_one_sku_can_be_sold_with_multiple_prices_sharing_one_stock(): void
     {

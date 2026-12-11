@@ -66,7 +66,7 @@
 </tr>
 @empty<tr><td colspan="8"><div class="cart-empty">Belum ada produk.</div></td></tr>@endforelse
 </tbody></table></div><div class="pagination">{{ $products->links() }}</div></div>
-@if($storeArchivedProducts->isNotEmpty() || ($isConsolidated && ($archivedProducts->isNotEmpty() || $archivedCategories->isNotEmpty())))
+@if($storeArchivedProducts->isNotEmpty() || $archivedProducts->isNotEmpty() || ($isConsolidated && $archivedCategories->isNotEmpty()))
 <div class="card card-pad" style="margin-top:16px"><div class="card-title"><div><h2>Arsip yang dapat dipulihkan</h2></div></div><div class="table-wrap"><table><thead><tr><th>Jenis</th><th>Nama</th><th>Warung</th><th>Diarsipkan</th><th></th></tr></thead><tbody>
 @foreach($storeArchivedProducts as $archive)
     <tr><td>Produk</td><td>{{ $archive->product->name }} · {{ $archive->product->sku }}</td><td>{{ $archiveStoreName }}</td><td>{{ $archive->created_at->format('d M Y H:i') }}</td>
@@ -77,16 +77,16 @@
         </form></td>
     </tr>
 @endforeach
-@if($isConsolidated)
 @foreach($archivedProducts as $product)
     <tr><td>Produk</td><td>{{ $product->name }} · {{ $product->sku }}</td><td>Semua warung</td><td>{{ $product->deleted_at?->format('d M Y H:i') }}</td>
-        <td><form method="POST" action="{{ route('products.restore',$product->id) }}" onsubmit="return confirm('Pulihkan produk ini dari arsip semua warung?')">
+        <td><form method="POST" action="{{ route('products.restore',$product->id) }}" data-confirm="Pulihkan produk ini di {{ $archiveStoreName }}?" onsubmit="return confirm(this.dataset.confirm)">
             @csrf
-            <input type="hidden" name="archive_store_id" value="all">
-            <button class="btn btn-soft btn-sm">Pulihkan</button>
+            <input type="hidden" name="archive_store_id" value="{{ $archiveScope }}">
+            <button class="btn btn-soft btn-sm">Pulihkan di {{ $archiveStoreName }}</button>
         </form></td>
     </tr>
 @endforeach
+@if($isConsolidated)
 @foreach($archivedCategories as $category)<tr><td>Kategori</td><td>{{ $category->name }}</td><td>Semua warung</td><td>{{ $category->deleted_at?->format('d M Y H:i') }}</td><td><form method="POST" action="{{ route('products.categories.restore',$category->id) }}">@csrf<button class="btn btn-soft btn-sm">Pulihkan</button></form></td></tr>@endforeach
 @endif
 </tbody></table></div></div>
