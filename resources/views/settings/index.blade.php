@@ -1,5 +1,26 @@
 @extends('layouts.app')
 @section('title', 'Pengaturan')
+@push('head')
+<style>
+    @media screen {
+        .device-settings {
+            align-items: start;
+            margin-top: 16px;
+        }
+        .member-card-list {
+            max-height: 210px;
+            overflow-y: auto;
+            padding-right: 6px;
+        }
+    }
+    .member-card-list .list-body {
+        display: flex;
+        flex-direction: column;
+        gap: 3px;
+        overflow-wrap: anywhere;
+    }
+</style>
+@endpush
 @section('content')
 <div class="page-head"><div><h1>Pengaturan sistem</h1><p>Pengaturan bertanda cabang aktif hanya berlaku untuk <b>{{ $settingsStore->name }}</b>.</p></div><span class="badge"><i class="bi bi-geo-alt"></i> {{ $settingsStore->name }}</span></div>
 @if($settingPermissions['business_rules'])
@@ -28,9 +49,9 @@
 </section>
 @endif
 @if($settingPermissions['branding'] || $settingPermissions['receipt'])</div>@endif
-@if($settingPermissions['devices'] || $settingPermissions['member_cards'])<div class="grid two-col" style="margin-top:16px">@endif
+@if($settingPermissions['devices'] || $settingPermissions['member_cards'])<div class="grid two-col device-settings">@endif
 @if($settingPermissions['devices'])<section class="card card-pad"><div class="card-title"><div><h2>Perangkat terhubung</h2><p>Printer Epson ePOS mencetak struk langsung dari kasir lewat jaringan lokal. Perangkat lain dicatat sebagai registrasi.</p></div><button class="btn btn-soft btn-sm" onclick="openDeviceForm()">Tambah</button></div><div class="list">@forelse($devices as $device)<div class="list-item device-item"><span class="list-icon"><i class="bi {{ $device->isEpsonPrinter() ? 'bi-printer' : 'bi-usb-symbol' }}"></i></span><div class="list-body"><div class="list-title">{{ $device->name }} @if($device->isEpsonPrinter())<span class="badge">Epson ePOS</span>@endif</div><div class="list-sub">{{ str_replace('_',' ',$device->type) }} · {{ $device->isEpsonPrinter() ? $device->eposUrl() : ($device->connection ?: 'Belum diisi') }} · {{ $device->store?->name ?? 'Semua cabang' }}@if($device->isEpsonPrinter()) · {{ $device->eposColumns() }} karakter{{ ($device->settings['auto_print'] ?? true) ? ' · cetak otomatis' : '' }}{{ ($device->settings['kitchen_copy'] ?? true) ? ' · + lembar dapur' : '' }}@endif @if($device->last_tested_at) · dicek {{ $device->last_tested_at->format('d/m H:i') }}@endif</div></div>@if(auth()->user()->canAccessStore($device->store_id))<div class="actions">@if($device->isEpsonPrinter())<button type="button" class="btn btn-soft btn-sm epos-test" data-url="{{ route('settings.device.test',$device) }}" data-epos="{{ json_encode($device->eposConfig()) }}"><i class="bi bi-printer"></i> Tes cetak</button>@else<form method="POST" action="{{ route('settings.device.test',$device) }}">@csrf<button class="btn btn-outline btn-sm">Cek konfigurasi</button></form>@endif<button type="button" class="btn btn-outline btn-sm edit-device" data-url="{{ route('settings.device.update',$device) }}" data-device="{{ json_encode(['name'=>$device->name,'type'=>$device->type,'driver'=>$device->driver,'connection'=>$device->connection,'store_id'=>$device->store_id,'settings'=>$device->settings]) }}" title="Ubah perangkat"><i class="bi bi-pencil"></i></button><form method="POST" action="{{ route('settings.device.destroy',$device) }}">@csrf @method('DELETE')<button class="btn btn-danger btn-sm" title="Lepas perangkat"><i class="bi bi-x"></i></button></form></div>@endif</div>@empty<div class="cart-empty">Belum ada perangkat.</div>@endforelse</div></section>@endif
-@if($settingPermissions['member_cards'])<section class="card card-pad"><div class="card-title"><div><h2>Kartu member pra-cetak</h2><p>Kartu dapat diaktifkan dan digunakan di semua warung usaha ini.</p></div></div><form method="POST" action="{{ route('settings.member-card') }}" class="actions" style="margin-bottom:12px">@csrf<input type="number" name="count" min="1" max="100" value="10" style="width:90px"><button class="btn btn-primary">Buat batch QR</button></form><div class="list">@forelse($cards as $card)<button type="button" class="list-item card-print-trigger" data-code="{{ $card->member_code }}" data-qr="{{ $card->qr_code }}" style="border:0;width:100%;text-align:left"><span class="list-icon"><i class="bi bi-qr-code"></i></span><span class="list-body"><b>{{ $card->member_code }}</b><small>Belum diaktivasi · klik untuk cetak</small></span></button>@empty<div class="cart-empty">Belum ada kartu siap pakai.</div>@endforelse</div></section>@endif
+@if($settingPermissions['member_cards'])<section class="card card-pad"><div class="card-title"><div><h2>Kartu member pra-cetak</h2><p>Kartu dapat diaktifkan dan digunakan di semua warung usaha ini.</p></div></div><form method="POST" action="{{ route('settings.member-card') }}" class="actions" style="margin-bottom:12px">@csrf<input type="number" name="count" min="1" max="100" value="10" style="width:90px"><button class="btn btn-primary">Buat batch QR</button></form><div class="list member-card-list" role="region" aria-label="Kartu member pra-cetak" tabindex="0">@forelse($cards as $card)<button type="button" class="list-item card-print-trigger" data-code="{{ $card->member_code }}" data-qr="{{ $card->qr_code }}" style="border:0;width:100%;text-align:left"><span class="list-icon"><i class="bi bi-qr-code"></i></span><span class="list-body"><b>{{ $card->member_code }}</b><small>Belum diaktivasi · klik untuk cetak</small></span></button>@empty<div class="cart-empty">Belum ada kartu siap pakai.</div>@endforelse</div></section>@endif
 @if($settingPermissions['devices'] || $settingPermissions['member_cards'])</div>@endif
 @if($canManageRoles)
 @if($isConsolidated)
