@@ -63,6 +63,45 @@ class OperationalFlowGapTest extends TestCase
         $this->assertSame(10000.0, (float) $data['sales']);
     }
 
+    public function test_report_paginates_details_and_keeps_full_period_totals(): void
+    {
+        ['tenant' => $tenant, 'store' => $store, 'admin' => $admin] = $this->setupWarung();
+        $time = now()->startOfDay();
+        for ($batch = 0; $batch < 50; $batch++) {
+            $sales = [];
+            for ($i = 1; $i <= 100; $i++) {
+                $sales[] = [
+                    'tenant_id' => $tenant->id, 'store_id' => $store->id, 'user_id' => $admin->id,
+                    'invoice_no' => 'INV-'.($batch * 100 + $i), 'status' => 'completed',
+                    'transaction_type' => 'sale', 'report_type' => 'real', 'service_type' => 'takeaway',
+                    'subtotal' => 10000, 'total' => 10000, 'paid_amount' => 10000, 'change_amount' => 0,
+                    'payment_method' => 'cash', 'transacted_at' => $time,
+                ];
+            }
+            Transaction::insert($sales);
+        }
+        DB::table('transaction_items')->insertUsing(
+            ['transaction_id', 'product_name', 'quantity', 'price', 'cost', 'subtotal'],
+            Transaction::selectRaw("id, 'Nasi', 1, 10000, 4000, 10000")->where('tenant_id', $tenant->id)
+        );
+        DB::table('transaction_payments')->insertUsing(
+            ['transaction_id', 'method', 'amount'],
+            Transaction::selectRaw("id, 'cash', 10000")->where('tenant_id', $tenant->id)
+        );
+
+        $this->actingAs($admin)->withSession(['store_id' => $store->id]);
+        $response = $this->get('/laporan?period=today&page=2')->assertOk();
+        $this->assertCount(50, $response->viewData('transactionRows'));
+        $this->assertSame(5000, $response->viewData('transactionRows')->total());
+        $this->assertSame(50000000.0, $response->viewData('sales'));
+        $this->assertSame(20000000.0, $response->viewData('cost'));
+        $this->assertSame(5000, $response->viewData('payments')->first()->count);
+        $this->assertEquals(5000, $response->viewData('productSales')->first()->quantity);
+        $this->get('/laporan?period=today&q=INV-5000')->assertOk()
+            ->assertViewHas('transactionRows', fn ($rows) => $rows->total() === 1)
+            ->assertViewHas('sales', 50000000.0);
+    }
+
     public function test_open_bill_is_updated_in_place_and_can_be_cancelled(): void
     {
         ['store' => $store, 'admin' => $admin, 'menu' => $menu] = $this->setupWarung();

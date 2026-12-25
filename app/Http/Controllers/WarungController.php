@@ -2933,7 +2933,7 @@ class WarungController extends Controller
         $factor = $this->reportFactor($type);
         [$period, $from, $to] = $this->reportRange($request);
         $storeId = $this->isConsolidated() ? null : $this->storeId();
-        $data = $exporter->data($this->tenantId(), $storeId, $from, $to, $factor);
+        $data = $exporter->data($this->tenantId(), $storeId, $from, $to, $factor, $request);
         ['sales' => $sales, 'cost' => $cost, 'expenses' => $expenses, 'tax' => $tax, 'service' => $service, 'profit' => $profit, 'daily' => $daily, 'payments' => $payments, 'transactions' => $transactionRows, 'products' => $productSales, 'newMembers' => $newMembers, 'topups' => $topups, 'depositUsed' => $depositUsed, 'turnoverNetDeposit' => $turnoverNetDeposit, 'storeComparison' => $storeComparison] = $data;
 
         return $this->view('reports.index', compact('type', 'factor', 'percentage', 'period', 'from', 'to', 'sales', 'cost', 'expenses', 'tax', 'service', 'profit', 'daily', 'payments', 'transactionRows', 'productSales', 'newMembers', 'topups', 'depositUsed', 'turnoverNetDeposit', 'storeComparison', 'canSeeNonReal'));

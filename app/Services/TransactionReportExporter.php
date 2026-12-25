@@ -9,6 +9,7 @@ use App\Models\Tenant;
 use App\Models\Transaction;
 use App\Support\Qty;
 use Carbon\Carbon;
+use Illuminate\Http\Request;
 use Illuminate\Support\Collection;
 use Illuminate\Support\Facades\DB;
 use PhpOffice\PhpSpreadsheet\Shared\Date as ExcelDate;
@@ -21,97 +22,124 @@ use PhpOffice\PhpSpreadsheet\Worksheet\Worksheet;
 
 class TransactionReportExporter
 {
-    public function data(int $tenantId, ?int $storeId, Carbon $from, Carbon $to, float|array $factor): array
+    public function data(int $tenantId, ?int $storeId, Carbon $from, Carbon $to, float|array $factor, ?Request $page = null): array
     {
         $factorForStore = fn (int|string|null $id): float => is_array($factor)
             ? (float) ($factor[(int) $id] ?? 1)
             : $factor;
-        $transactions = Transaction::with(['items', 'user', 'member', 'payments', 'store'])
-            ->where('tenant_id', $tenantId)
+        $salesQuery = Transaction::where('tenant_id', $tenantId)
             ->where('status', 'completed')
             ->where('transaction_type', 'sale')
             ->when($storeId, fn ($query) => $query->where('store_id', $storeId))
-            ->whereBetween('transacted_at', [$from, $to])
-            ->orderBy('transacted_at')
-            ->get();
-        $expenseRows = Expense::with('user')
-            ->where('tenant_id', $tenantId)
+            ->whereBetween('transacted_at', [$from, $to]);
+        $details = (clone $salesQuery)->with(['items', 'user', 'member', 'payments', 'store'])
+            ->orderBy('transacted_at')->orderBy('id');
+        $expensesQuery = Expense::where('tenant_id', $tenantId)
             ->when($storeId, fn ($query) => $query->where('store_id', $storeId))
-            ->whereBetween('expense_date', [$from->toDateString(), $to->toDateString()])
-            ->orderBy('expense_date')
-            ->get();
+            ->whereBetween('expense_date', [$from->toDateString(), $to->toDateString()]);
 
-        $scaledSales = $transactions->sum(fn (Transaction $transaction) => (float) $transaction->total * $factorForStore($transaction->store_id));
-        $scaledCost = $transactions->sum(fn (Transaction $transaction) => $transaction->items->sum(fn ($item) => $item->cost * $item->quantity) * $factorForStore($transaction->store_id));
+        if ($page) {
+            $search = trim($page->string('q')->toString());
+            if ($search !== '') {
+                $like = '%'.$search.'%';
+                $details->where(fn ($query) => $query->where('invoice_no', 'like', $like)
+                    ->orWhereHas('user', fn ($user) => $user->where('name', 'like', $like))
+                    ->orWhereHas('member', fn ($member) => $member->where('name', 'like', $like))
+                    ->orWhereHas('items', fn ($items) => $items->where('product_name', 'like', $like))
+                    ->orWhere('payment_method', 'like', $like)
+                    ->orWhereHas('payments', fn ($payments) => $payments->where('method', 'like', $like)->orWhere('provider', 'like', $like)));
+            }
+            $transactions = $details->paginate(50)->withQueryString()->fragment('report-details');
+            $expenseRows = $expensesQuery->selectRaw('store_id, SUM(amount) as amount')->groupBy('store_id')->get();
+            $rows = $salesQuery->with(['items:id,transaction_id,product_name,cost,quantity,subtotal',
+                'payments:id,transaction_id,method,provider,amount', 'store:id,name'])->lazyById(200);
+        } else {
+            $transactions = $details->get();
+            $expenseRows = $expensesQuery->with('user')->orderBy('expense_date')->get();
+            $rows = $transactions;
+        }
+
         $scaledExpenses = $expenseRows->sum(fn (Expense $expense) => (float) $expense->amount * $factorForStore($expense->store_id));
-        // Pajak dititipkan pelanggan untuk disetor, sehingga tidak dihitung sebagai laba.
-        $scaledTax = $transactions->sum(fn (Transaction $transaction) => (float) $transaction->tax_amount * $factorForStore($transaction->store_id));
-        $scaledService = $transactions->sum(fn (Transaction $transaction) => (float) $transaction->service_charge * $factorForStore($transaction->store_id));
+        $scaledSales = $scaledCost = $scaledTax = $scaledService = 0.0;
+        $depositUsed = $depositFallback = 0.0;
+        $days = $methods = $products = $stores = [];
+        foreach ($rows as $transaction) {
+            $id = $transaction->store_id;
+            $scale = $factorForStore($id);
+            $total = (float) $transaction->total * $scale;
+            $scaledSales += $total;
+            $scaledTax += $transaction->tax_amount * $scale;
+            $scaledService += $transaction->service_charge * $scale;
+            $date = $transaction->transacted_at->toDateString();
+            $days[$date] = ($days[$date] ?? 0) + $total;
+            $stores[$id] ??= (object) ['store' => $transaction->store?->name ?? 'Warung', 'sales' => 0, 'transactions' => 0];
+            $stores[$id]->sales += $total;
+            $stores[$id]->transactions++;
 
-        $daily = $transactions->groupBy(fn (Transaction $transaction) => $transaction->transacted_at->toDateString())
-            ->map(fn (Collection $rows, string $date) => (object) [
-                'date' => $date,
-                'total' => round($rows->sum(fn (Transaction $transaction) => (float) $transaction->total * $factorForStore($transaction->store_id)), 2),
-            ])->values();
-        $paymentRows = $transactions->flatMap(function (Transaction $transaction) use ($factorForStore) {
-            $rowFactor = $factorForStore($transaction->store_id);
-            if ($transaction->payments->isNotEmpty()) {
-                $changeRemaining = (float) $transaction->change_amount;
-
-                return $transaction->payments->map(function ($payment) use ($transaction, $rowFactor, &$changeRemaining) {
-                    $amount = (float) $payment->amount;
-                    if ($payment->method === 'cash' && $changeRemaining > 0) {
-                        $deduction = min($amount, $changeRemaining);
-                        $amount -= $deduction;
-                        $changeRemaining -= $deduction;
-                    }
-
-                    return (object) [
-                        'method' => $payment->method,
-                        'provider' => $payment->provider,
-                        'amount' => $amount * $rowFactor,
-                        'transaction_id' => $transaction->id,
-                    ];
-                })->filter(fn ($payment) => $payment->amount > 0);
+            foreach ($transaction->items as $item) {
+                $scaledCost += $item->cost * $item->quantity * $scale;
+                $name = $item->product_name;
+                $products[$name] ??= (object) ['name' => $name, 'quantity' => 0, 'sales' => 0];
+                $products[$name]->quantity += $item->quantity;
+                $products[$name]->sales += $item->subtotal * $scale;
             }
 
-            return collect([(object) ['method' => $transaction->payment_method, 'provider' => null, 'amount' => (float) $transaction->total * $rowFactor, 'transaction_id' => $transaction->id]]);
-        });
-        $payments = $paymentRows->groupBy(fn ($row) => $row->method.'|'.($row->provider ?: '-'))
-            ->map(fn (Collection $rows) => (object) [
-                'payment_method' => $rows->first()->method,
-                'provider' => $rows->first()->provider,
-                'total' => round($rows->sum('amount'), 2),
-                'count' => $rows->pluck('transaction_id')->unique()->count(),
-            ])->values();
-        $productSales = $transactions->flatMap(fn (Transaction $transaction) => $transaction->items->map(fn ($item) => (object) [
-            'product_name' => $item->product_name,
-            'quantity' => $item->quantity,
-            'subtotal' => (float) $item->subtotal * $factorForStore($transaction->store_id),
-        ]))->groupBy('product_name')->map(fn (Collection $items, string $name) => (object) [
-            'name' => $name,
-            'quantity' => $items->sum('quantity'),
-            'sales' => round($items->sum('subtotal'), 2),
-        ])->sortByDesc('quantity')->values();
+            if ($transaction->payment_method === 'deposit') {
+                $depositFallback += $total;
+            }
+            $change = (float) $transaction->change_amount;
+            $seen = [];
+            $receipts = $transaction->payments->isEmpty()
+                ? [(object) ['method' => $transaction->payment_method, 'provider' => null, 'amount' => $transaction->total]]
+                : $transaction->payments;
+            foreach ($receipts as $payment) {
+                $amount = (float) $payment->amount;
+                if ($payment->method === 'cash' && $change > 0 && $transaction->payments->isNotEmpty()) {
+                    $deduction = min($amount, $change);
+                    $amount -= $deduction;
+                    $change -= $deduction;
+                }
+                $amount *= $scale;
+                if ($amount <= 0 && $transaction->payments->isNotEmpty()) {
+                    continue;
+                }
+                if ($payment->method === 'deposit') {
+                    $depositUsed += $amount;
+                }
+                $key = $payment->method.'|'.($payment->provider ?: '-');
+                $methods[$key] ??= (object) ['payment_method' => $payment->method, 'provider' => $payment->provider, 'total' => 0, 'count' => 0];
+                $methods[$key]->total += $amount;
+                if (!isset($seen[$key])) {
+                    $methods[$key]->count++;
+                    $seen[$key] = true;
+                }
+            }
+        }
+
+        ksort($days);
+        $daily = collect($days)->map(fn ($total, $date) => (object) ['date' => $date, 'total' => round($total, 2)])->values();
+        $payments = collect($methods)->values();
+        foreach ($payments as $payment) {
+            $payment->total = round($payment->total, 2);
+        }
+        $productSales = collect($products)->sortByDesc('quantity')->values();
+        $storeComparison = collect($stores)->sortByDesc('sales')->values();
+        foreach ($productSales->concat($storeComparison) as $row) {
+            $row->sales = round($row->sales, 2);
+        }
         $newMembers = Member::where('tenant_id', $tenantId)->whereBetween('created_at', [$from, $to])->count();
         $topupRows = DB::table('deposit_transactions')->where('tenant_id', $tenantId)->where('type', 'credit')
             ->whereNull('transaction_id')
             ->where(fn ($query) => $query->whereIn('payment_method', ['cash', 'transfer'])->orWhereNull('payment_method'))
-            ->when($storeId, fn ($query) => $query->where('store_id', $storeId))->whereBetween('created_at', [$from, $to])->get();
+            ->when($storeId, fn ($query) => $query->where('store_id', $storeId))->whereBetween('created_at', [$from, $to])
+            ->selectRaw('store_id, payment_method, COUNT(*) as receipts, SUM(amount) as amount')
+            ->groupBy('store_id', 'payment_method')->get();
         $topups = $topupRows->groupBy(fn ($row) => $row->payment_method ?: 'cash')->map(fn (Collection $rows, string $method) => (object) [
             'method' => $method,
-            'count' => $rows->count(),
+            'count' => (int) $rows->sum('receipts'),
             'total' => round($rows->sum(fn ($row) => (float) $row->amount * $factorForStore($row->store_id)), 2),
         ])->values();
-        $depositUsed = round($paymentRows->where('method', 'deposit')->sum('amount'), 2);
-        if ($depositUsed === 0.0) {
-            $depositUsed = round($transactions->where('payment_method', 'deposit')->sum(fn (Transaction $transaction) => (float) $transaction->total * $factorForStore($transaction->store_id)), 2);
-        }
-        $storeComparison = $transactions->groupBy('store_id')->map(fn (Collection $rows) => (object) [
-            'store' => $rows->first()->store?->name ?? 'Warung',
-            'sales' => round($rows->sum('total') * $factorForStore($rows->first()->store_id), 2),
-            'transactions' => $rows->count(),
-        ])->sortByDesc('sales')->values();
+        $depositUsed = round($depositUsed, 2) ?: round($depositFallback, 2);
 
         return [
             'transactions' => $transactions,
